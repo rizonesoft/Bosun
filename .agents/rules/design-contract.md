@@ -19,4 +19,4 @@ trigger: always_on
 - No static design-lint script is installed yet; verify generated theme and icons with `python scripts/build-theme.py --check` and `python scripts/build-icons.py --check`.
 
 ## Rendered check
-- Run `pwsh scripts/render-pages.ps1` to render built Bosun Panel views off-screen to `build/renders/`; use `pwsh scripts/capture-window.ps1` for live window captures.
+- Run `pwsh scripts/render-pages.ps1` to render built Bosun Panel views off-screen to `build/renders/`; use `pwsh scripts/capture-window.ps1 -Path <exe> -Out <png>` for live window captures.
