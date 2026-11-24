@@ -29,7 +29,7 @@ The generic review skills check the failure modes this file names for the area a
 - A poll that starts a stopped WSL VM.
 - A machine change with no preview, read-back or undo, or a whole-panel elevation where one command would do.
 - A timer, poller or animation that keeps running for a hidden page, a live blur, motion that ignores the system setting, or anything that pushes the idle budget past 150 MB and 1% CPU.
-- A hex colour or font size outside `Theme/Generated`, status shown by colour alone, an icon-only control without an automation name, or a stubbed control with no owner section.
+- A hex colour or font size outside `src/Bosun.Panel/Theme/Generated/`, status shown by colour alone, an icon-only control without an automation name, or a stubbed control with no owner section.
 - A value that can't be read displayed as 0 instead of "Not available" with a reason.
 
 ## Autonomy and ambition
@@ -84,3 +84,5 @@ The owner set this on 2026-11-10 and restated it on 2026-11-12, and it governs e
 ## TODO workflow
 
 Plan and build through the TODO system: [docs/todo-workflow.md](./docs/todo-workflow.md).
+
+- **Design contract rule:** always read `.agents/rules/design-contract.md` (mirrored at `.claude/rules/design-contract.md`) before UI edits; verify theme and icons with `python scripts/build-theme.py --check` and `python scripts/build-icons.py --check`.
