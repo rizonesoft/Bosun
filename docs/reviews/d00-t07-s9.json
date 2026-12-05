@@ -1,0 +1,94 @@
+{
+  "ref": "D00 T07 \u00a79",
+  "title": "One documented .NET test command with progress",
+  "implementation_sha": "87467dcf657c022701af4aa665af9e2b37950b62",
+  "date": "2026-12-06",
+  "reviews": [
+    {
+      "round": 1,
+      "report": "docs/reviews/00-workspace/D00-T07-s9.md",
+      "verdict": "fixed"
+    },
+    {
+      "round": 2,
+      "report": "docs/reviews/00-workspace/D00-T07-s9.md",
+      "verdict": "fixed"
+    },
+    {
+      "round": 3,
+      "report": "docs/reviews/00-workspace/D00-T07-s9.md",
+      "verdict": "stopped-low-severity"
+    }
+  ],
+  "checks": [
+    "pwsh tests/dotnet_nodes_progress_test.ps1 -> all checks passed (14 checks)",
+    "pwsh tests/dotnet_nodes_test.ps1 -> all checks passed (5 checks)",
+    "pwsh tests/check_all_test.ps1 -> all checks passed",
+    "CI build.yml https://github.com/rizonesoft/Bosun/actions/runs/47582446419 & plan.yml https://github.com/rizonesoft/Bosun/actions/runs/47582446336 at 87467dc -> green; Bosun.Core.Tests [+415/x0/?0], Bosun.Panel.Tests [+1018/x0/?2], all 3 steps passed in 158 s"
+  ],
+  "completion": {
+    "report": "docs/reviews/00-workspace/D00-T07-s9.md",
+    "verdict": "completed",
+    "candidate": "99d0364ea69ce6ba827a8e761689e99743d6ae3c",
+    "reviewer": "astra",
+    "model": "gpt-6.2-astra",
+    "filed": []
+  },
+  "rounds_spent": 3,
+  "cap_outcome": "Round 3 returned 2 P3 findings (severity stop); both fixed in 99d0364.",
+  "plan": {
+    "report": "docs/reviews/00-workspace/D00-T07-s9.md",
+    "candidate": "92e0d08c5c979df5ae61b081acf509dddcaf9ac7",
+    "reviewer": "astra",
+    "model": "gpt-6.2-astra",
+    "effort": "medium",
+    "lenses": [
+      "plan"
+    ]
+  },
+  "policy": "92e0d08c5c979df5ae61b081acf509dddcaf9ac7",
+  "schedule": {
+    "completion_order": "last",
+    "max_low_rounds": 32,
+    "max_repair_cycles": 33,
+    "severity_stop_after": 0,
+    "recurrence_cap": 3,
+    "plan": {
+      "effort": "medium",
+      "lenses": [
+        "plan"
+      ]
+    },
+    "rounds": [
+      {
+        "effort": "medium",
+        "lenses": [
+          "adversarial"
+        ]
+      }
+    ],
+    "rotation": {
+      "effort": "low",
+      "lenses": [
+        "consistency",
+        "quality",
+        "integration",
+        "source-defect",
+        "design",
+        "optimization",
+        "record",
+        "plan-delivery"
+      ]
+    },
+    "escalation": {
+      "effort": "low",
+      "lenses": [
+        "adversarial"
+      ]
+    },
+    "completion": {
+      "effort": "medium"
+    }
+  },
+  "round_cap": 33
+}
