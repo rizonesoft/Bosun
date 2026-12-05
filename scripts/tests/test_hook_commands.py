@@ -40,12 +40,19 @@ class HookInterpreter(unittest.TestCase):
     def test_every_hook_starts_under_either_name(self):
         commands = hook_commands()
         self.assertTrue(commands)
-        for command in commands:
+        helio_command = "command -v helio >/dev/null 2>&1 && timeout 3 helio hook claude || true"
+        python_commands = [command for command in commands if command != helio_command]
+        self.assertTrue(python_commands)
+        for command in python_commands:
             for interpreter in ("python", "python3"):
                 with self.subTest(command=command, interpreter=interpreter):
                     done = self.run_with_only(interpreter, command)
                     self.assertEqual(done.returncode, 0, done.stderr)
                     self.assertRegex(done.stdout, r"ran: project/scripts/(run-guard|tool-guard|dispatch_hook|overlay_rules_hook)\.py")
+        if helio_command in commands:
+            with self.subTest(command=helio_command, helio="absent"):
+                done = self.run_with_only("python", helio_command)
+                self.assertEqual(done.returncode, 0, done.stderr)
 
     def test_the_deny_list_hook_sees_every_shell_and_connector_tool(self):
         settings = json.loads((ROOT / ".claude" / "settings.json").read_text(encoding="utf-8"))
