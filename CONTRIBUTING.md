@@ -19,6 +19,7 @@ Nothing is scheduled. An unattended run starts only when you start it (`pwsh scr
 ## What do I need?
 
 - Windows 11 with Visual Studio's C++ tools and CMake 3.25 or later.
+- .NET 11 SDK (`11.0.100` or a later 11.0 feature band, release only as pinned in `global.json`).
 - WSL 2 with an `Ubuntu` distro for the WSL tests.
 - Python 3.14 or later.
 - Node.js, for `scripts/verify-agent-tiers.mjs`.
@@ -30,6 +31,12 @@ pwsh scripts/check-all.ps1
 ```
 
 That one command runs every gate in order and stops at the first failure, naming the step, its command and its exit code: the plan, the agent tiers, the native build, the language standard of every compile, the hardening of every built image (control-flow guard, ASLR, NX and CET), the C++ tests, every PowerShell test in `tests/`, and the Python suite. `-List` prints the steps and what a default run leaves out, `-Only <name>` runs just the steps named, and `-Wsl` adds the WSL side, which a default run never starts. The build and the Python suite take a turn in the queue through `bosun run --` when `bosun` is installed, so they queue with everything else on your machine.
+
+To build the native tools (`build/Release/bosun.exe`, required by `Bosun.Core.Tests`), restore and build `Bosun.slnx` (`-maxCpuCount:2`), and run both .NET test suites (`Bosun.Core.Tests` and `Bosun.Panel.Tests`) queued through `bosun run --` when installed, with the .NET SDK pinned in `global.json` (`11.0.100`, release only, `rollForward: latestFeature`):
+
+```
+pwsh scripts/check-all.ps1 -Only build,dotnet-build,dotnet-tests
+```
 
 `todo/implementation-plan.md` is generated. Edit the TODO sections, then run `python scripts/todo-graph.py plan --sync`.
 

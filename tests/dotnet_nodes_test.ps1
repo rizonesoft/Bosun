@@ -12,7 +12,10 @@
 # enough not to need a slot. Each build runs in a job object (scripts/lib/job-measure.ps1) that stays open until
 # its nodes have been watched: the nodes are the job's own live members, never matched by name or by a recorded id,
 # and ending the job ends every process the build started, on success, failure, a timeout or an interruption.
-param([switch]$BreakBuild)
+param(
+  [switch]$BreakBuild,
+  [ValidateRange(1, 300)][int]$ProgressSeconds = 30
+)
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot
 . (Join-Path $repo 'scripts/lib/scratch.ps1')
@@ -51,16 +54,28 @@ function New-Fixture([string]$name, [switch]$WithoutRsp) {
 # lists only its live members, so a process id reused by an unrelated process is never mistaken for one of them.
 # The job stays open after the build returns, so the nodes can be watched; disposing it ends everything in it. A
 # build past the limit is ended with its whole job and throws.
-function Invoke-Build([string]$dir) {
+function Invoke-Build([string]$dir, [string]$label) {
   $dotnet = (Get-Command dotnet -CommandType Application | Select-Object -First 1).Source
-  $line = (@($dotnet, 'build', 'Nodes.slnx', '-nologo', '-v:q') | ForEach-Object { ConvertTo-CommandLineArgument $_ }) -join ' '
+  $argv = if ($dotnet -match '\.(cmd|bat)$') {
+    @((Join-Path $env:SystemRoot 'System32\cmd.exe'), '/d', '/c', $dotnet, 'build', 'Nodes.slnx', '-nologo', '-v:q')
+  } else {
+    @($dotnet, 'build', 'Nodes.slnx', '-nologo', '-v:q')
+  }
+  $line = ($argv | ForEach-Object { ConvertTo-CommandLineArgument $_ }) -join ' '
   $run = [Bosun.JobMeasure+Run]::new($line, $dir, (Join-Path $dir 'build.log'))
   $script:jobs.Add($run)
+  $nextProgress = [double]$ProgressSeconds
   # Short slices, so Ctrl+C is seen within one of them and the finally below ends the job at once.
   while (-not $run.Wait(200)) {
-    if ($run.ElapsedSeconds -gt $limitSeconds) {
+    $elapsed = $run.ElapsedSeconds
+    if ($elapsed -gt $limitSeconds) {
       [void]$run.Finish($true)
       throw "the build in $dir passed its $limitSeconds second limit and was ended with its whole job"
+    }
+    if ($elapsed -ge $nextProgress) {
+      [Console]::Out.WriteLine("  building ${label}: $([int][math]::Floor($elapsed)) s elapsed")
+      [Console]::Out.Flush()
+      while ($elapsed -ge $nextProgress) { $nextProgress += $ProgressSeconds }
     }
   }
   [pscustomobject]@{ Run = $run; ExitCode = $run.Finish($false).ExitCode }
@@ -79,10 +94,10 @@ try {
   # With Directory.Build.rsp, as the repository builds: no node of this build is alive 5 seconds after it returns.
   'case: with Directory.Build.rsp'
   $with = New-Fixture 'with-rsp'
-  $build = Invoke-Build $with
+  $build = Invoke-Build $with 'with Directory.Build.rsp'
   Start-Sleep -Seconds 5
   $left = Get-OwnNodes $build.Run
-  Check 'a build with the repository''s Directory.Build.rsp succeeds' ($build.ExitCode -eq 0) "(exit $($build.ExitCode): $((Get-Content -LiteralPath (Join-Path $with 'build.log') -Tail 5) -join ' / '))"
+  Check 'a build with the repository''s Directory.Build.rsp succeeds' ($build.ExitCode -eq 0) "(case: with Directory.Build.rsp, exit $($build.ExitCode), log: $(Join-Path $with 'build.log'))"
   Check 'it leaves no MSBuild node it started alive 5 seconds after it returns' ($left.Count -eq 0) "($($left.Count) left: $(($left | ForEach-Object { $_.ProcessId }) -join ', '))"
   $build.Run.Dispose()
 
@@ -90,10 +105,10 @@ try {
   # cannot see them survive would pass on a file that did nothing.
   'case: without Directory.Build.rsp'
   $without = New-Fixture 'without-rsp' -WithoutRsp
-  $build = Invoke-Build $without
+  $build = Invoke-Build $without 'without Directory.Build.rsp'
   Start-Sleep -Seconds 5
   $left = Get-OwnNodes $build.Run
-  Check 'the same build without Directory.Build.rsp succeeds' ($build.ExitCode -eq 0) "(exit $($build.ExitCode): $((Get-Content -LiteralPath (Join-Path $without 'build.log') -Tail 5) -join ' / '))"
+  Check 'the same build without Directory.Build.rsp succeeds' ($build.ExitCode -eq 0) "(case: without Directory.Build.rsp, exit $($build.ExitCode), log: $(Join-Path $without 'build.log'))"
   Check 'and leaves the nodes it started alive to be reused, so the check above can fail' ($left.Count -gt 0)
   # Their process objects, held before the job ends, so the check below asks about these processes and not about
   # whatever may later reuse their ids.
