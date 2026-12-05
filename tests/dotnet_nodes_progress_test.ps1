@@ -79,7 +79,14 @@ function Invoke-NodesHarness([string[]]$extraArgs, [hashtable]$extraEnv, [int]$t
   $null = $proc.Start()
   $capture.Attach($proc)
   try {
-    $exited = $proc.WaitForExit($timeoutMs)
+    $deadline = [DateTimeOffset]::UtcNow.AddMilliseconds($timeoutMs)
+    $exited = $false
+    while ([DateTimeOffset]::UtcNow -lt $deadline) {
+      if ($proc.WaitForExit(200)) {
+        $exited = $true
+        break
+      }
+    }
     if ($exited) {
       $proc.WaitForExit()
       $code = $proc.ExitCode
@@ -207,7 +214,8 @@ exit $code
     BOSUN_FAKE_DOTNET_EXIT = '0'
   } 90000
 
-  $tStart30 = [DateTimeOffset]::Parse((Get-Content -LiteralPath $start30 -Raw).Trim())
+  $caseLine30 = $res30.Stdout | Where-Object { $_.Text -eq 'case: with Directory.Build.rsp' } | Select-Object -First 1
+  $tStart30 = if ($caseLine30) { $caseLine30.TimestampUtc } else { [DateTimeOffset]::Parse((Get-Content -LiteralPath $start30 -Raw).Trim()) }
   $tDone30 = [DateTimeOffset]::Parse((Get-Content -LiteralPath $done30 -Raw).Trim())
   $prog30 = @($res30.Stdout | Where-Object { $_.Text -match '^\s*building with Directory\.Build\.rsp:\s+(\d+)\s+s elapsed$' })
   $firstDelta30 = if ($prog30.Count -gt 0) { ($prog30[0].TimestampUtc - $tStart30).TotalSeconds } else { -1 }
@@ -215,7 +223,7 @@ exit $code
   $early30 = @($prog30 | Where-Object { ($_.TimestampUtc - $tStart30).TotalSeconds -lt 28.0 })
   $live30 = @($prog30 | Where-Object { $_.TimestampUtc -lt $tDone30 })
   $allOut30 = (($res30.Stdout | ForEach-Object { $_.Text }) + ($res30.Stderr | ForEach-Object { $_.Text })) -join "`n"
-  Check 'default 30-second interval emits zero progress lines before 28 s' ($res30.Exited -and $early30.Count -eq 0) "(early=$($early30.Count), firstDelta=$([math]::Round($firstDelta30, 2))s)"
+  Check 'default 30-second interval emits zero progress lines before 28 s' ($res30.Exited -and $null -ne $caseLine30 -and $early30.Count -eq 0) "(early=$($early30.Count), firstDelta=$([math]::Round($firstDelta30, 2))s)"
   Check 'default 30-second interval emits live progress near 30 s before build exit' ($live30.Count -ge 1 -and $firstDelta30 -ge 28.0 -and $firstDelta30 -le 35.0 -and $firstElapsed30 -ge 30) "(live=$($live30.Count), firstDelta=$([math]::Round($firstDelta30, 2))s, reported=$firstElapsed30)"
   Check 'default 30-second run never leaks build.log sentinel to stdout or stderr' (-not $allOut30.Contains($sentinel30))
 
@@ -231,7 +239,7 @@ exit $code
 
   $stdoutFail = ($resFail.Stdout | ForEach-Object { $_.Text }) -join "`n"
   $stderrFail = ($resFail.Stderr | ForEach-Object { $_.Text }) -join "`n"
-  $logMatch = [regex]::Match($stdoutFail, 'case: with Directory\.Build\.rsp, exit 7, log: ([^\r\n\)]+build\.log)')
+  $logMatch = [regex]::Match($stdoutFail, '(?m)case: with Directory\.Build\.rsp, exit 7, log: (.+?build\.log)\)\r?$')
   $logPath = if ($logMatch.Success) { $logMatch.Groups[1].Value.Trim() } else { '' }
   $logHasSentinel = ($logPath -and (Test-Path -LiteralPath $logPath) -and (Get-Content -LiteralPath $logPath -Raw).Contains($sentinelFail))
   Check 'nonzero build exits nonzero and reports case, exit code, and build.log path' ($resFail.Exited -and $resFail.ExitCode -ne 0 -and $logMatch.Success) "(exit=$($resFail.ExitCode), log=$logPath)"

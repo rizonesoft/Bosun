@@ -56,12 +56,12 @@ function New-Fixture([string]$name, [switch]$WithoutRsp) {
 # build past the limit is ended with its whole job and throws.
 function Invoke-Build([string]$dir, [string]$label) {
   $dotnet = (Get-Command dotnet -CommandType Application | Select-Object -First 1).Source
-  $argv = if ($dotnet -match '\.(cmd|bat)$') {
-    @((Join-Path $env:SystemRoot 'System32\cmd.exe'), '/d', '/c', $dotnet, 'build', 'Nodes.slnx', '-nologo', '-v:q')
+  if ($dotnet -match '\.(cmd|bat)$') {
+    $cmdExe = ConvertTo-CommandLineArgument (Join-Path $env:SystemRoot 'System32\cmd.exe')
+    $line = "$cmdExe /d /c `"$dotnet`" build Nodes.slnx -nologo -v:q"
   } else {
-    @($dotnet, 'build', 'Nodes.slnx', '-nologo', '-v:q')
+    $line = (@($dotnet, 'build', 'Nodes.slnx', '-nologo', '-v:q') | ForEach-Object { ConvertTo-CommandLineArgument $_ }) -join ' '
   }
-  $line = ($argv | ForEach-Object { ConvertTo-CommandLineArgument $_ }) -join ' '
   $run = [Bosun.JobMeasure+Run]::new($line, $dir, (Join-Path $dir 'build.log'))
   $script:jobs.Add($run)
   $nextProgress = [double]$ProgressSeconds
