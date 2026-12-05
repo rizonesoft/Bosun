@@ -213,16 +213,18 @@ exit $code
   } 90000
 
   $caseLine30 = $res30.Stdout | Where-Object { $_.Text -eq 'case: with Directory.Build.rsp' } | Select-Object -First 1
-  $tStart30 = if ($caseLine30) { $caseLine30.TimestampUtc } else { [DateTimeOffset]::Parse((Get-Content -LiteralPath $start30 -Raw).Trim()) }
+  $tFakeStart30 = [DateTimeOffset]::Parse((Get-Content -LiteralPath $start30 -Raw).Trim())
   $tDone30 = [DateTimeOffset]::Parse((Get-Content -LiteralPath $done30 -Raw).Trim())
   $prog30 = @($res30.Stdout | Where-Object { $_.Text -match '^\s*building with Directory\.Build\.rsp:\s+(\d+)\s+s elapsed$' })
-  $firstDelta30 = if ($prog30.Count -gt 0) { ($prog30[0].TimestampUtc - $tStart30).TotalSeconds } else { -1 }
+  $firstDeltaFake30 = if ($prog30.Count -gt 0) { ($prog30[0].TimestampUtc - $tFakeStart30).TotalSeconds } else { -1 }
+  $firstDeltaCase30 = if ($prog30.Count -gt 0 -and $caseLine30) { ($prog30[0].TimestampUtc - $caseLine30.TimestampUtc).TotalSeconds } else { -1 }
   $firstElapsed30 = if ($prog30.Count -gt 0 -and $prog30[0].Text -match '(\d+)\s+s elapsed$') { [int]$Matches[1] } else { -1 }
-  $early30 = @($prog30 | Where-Object { ($_.TimestampUtc - $tStart30).TotalSeconds -lt 28.0 })
+  $earlyFake30 = @($prog30 | Where-Object { ($_.TimestampUtc - $tFakeStart30).TotalSeconds -lt 25.0 })
+  $earlyCase30 = if ($caseLine30) { @($prog30 | Where-Object { ($_.TimestampUtc - $caseLine30.TimestampUtc).TotalSeconds -lt 28.0 }) } else { @() }
   $live30 = @($prog30 | Where-Object { $_.TimestampUtc -lt $tDone30 })
   $allOut30 = (($res30.Stdout | ForEach-Object { $_.Text }) + ($res30.Stderr | ForEach-Object { $_.Text })) -join "`n"
-  Check 'default 30-second interval emits zero progress lines before 28 s' ($res30.Exited -and $null -ne $caseLine30 -and $early30.Count -eq 0) "(early=$($early30.Count), firstDelta=$([math]::Round($firstDelta30, 2))s)"
-  Check 'default 30-second interval emits live progress near 30 s before build exit' ($live30.Count -ge 1 -and $firstDelta30 -ge 28.0 -and $firstDelta30 -le 35.0 -and $firstElapsed30 -ge 30) "(live=$($live30.Count), firstDelta=$([math]::Round($firstDelta30, 2))s, reported=$firstElapsed30)"
+  Check 'default 30-second interval emits zero early progress lines' ($res30.Exited -and $null -ne $caseLine30 -and $earlyFake30.Count -eq 0 -and $earlyCase30.Count -eq 0) "(earlyFake=$($earlyFake30.Count), earlyCase=$($earlyCase30.Count), deltaFake=$([math]::Round($firstDeltaFake30, 2))s, deltaCase=$([math]::Round($firstDeltaCase30, 2))s)"
+  Check 'default 30-second interval emits live progress near 30 s from build start before exit' ($live30.Count -ge 1 -and $firstDeltaFake30 -ge 25.0 -and $firstDeltaFake30 -le 35.0 -and $firstDeltaCase30 -ge 28.0 -and $firstDeltaCase30 -le 35.0 -and $firstElapsed30 -ge 30) "(live=$($live30.Count), deltaFake=$([math]::Round($firstDeltaFake30, 2))s, deltaCase=$([math]::Round($firstDeltaCase30, 2))s, reported=$firstElapsed30)"
   Check 'default 30-second run never leaks build.log sentinel to stdout or stderr' (-not $allOut30.Contains($sentinel30))
 
   # 2c. Nonzero-exit build failure: exits nonzero, names case/exit/log path, retains sentinel in build.log, omits it from stdout/stderr.

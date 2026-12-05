@@ -45,14 +45,8 @@ jobs:
           python-version: '3.14'
       - name: Icon generator packages
         run: python -m pip install --disable-pip-version-check -r scripts/requirements-icons.txt
-      - name: Build
-        run: pwsh scripts\build.ps1
-      - name: .NET SDK in use
-        run: dotnet --version
-      - name: Build the .NET solution
-        run: dotnet build Bosun.slnx -nologo -maxCpuCount:2
-      - name: .NET tests
-        run: dotnet test --solution Bosun.slnx --no-build
+      - name: Build native tools and run .NET suites
+        run: pwsh scripts/check-all.ps1 -Only build,dotnet-build,dotnet-tests
       # Built so it can't rot, never run here: the smoke presses real keys on a desktop (D02 T02 §10).
       - name: Build the end-to-end smoke
         run: dotnet build tests/Bosun.Panel.E2E -nologo -maxCpuCount:2
