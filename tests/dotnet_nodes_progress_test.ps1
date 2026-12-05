@@ -132,9 +132,9 @@ try {
 
   $needsSection = [regex]::Match($contrib, '(?s)## What do I need\?(.*?)## Which checks must pass\?').Groups[1].Value
   $checksSection = [regex]::Match($contrib, '(?s)## Which checks must pass\?(.*?)## ').Groups[1].Value
-  $sdkEscaped = [regex]::Escape($sdkVersion)
-  Check 'CONTRIBUTING.md names the global.json SDK version in What do I need' ($needsSection -match $sdkEscaped -and $needsSection -match 'global\.json') "(sdk $sdkVersion)"
-  Check 'CONTRIBUTING.md names the global.json SDK version beside the .NET test command' ($checksSection -match $sdkEscaped -and $checksSection -match 'global\.json') "(sdk $sdkVersion)"
+  $sdkToken = '(?<![0-9A-Za-z._-])' + [regex]::Escape($sdkVersion) + '(?![0-9A-Za-z._-])'
+  Check 'CONTRIBUTING.md names the global.json SDK version in What do I need' ($needsSection -match $sdkToken -and $needsSection -match 'global\.json') "(sdk $sdkVersion)"
+  Check 'CONTRIBUTING.md names the global.json SDK version beside the .NET test command' ($checksSection -match $sdkToken -and $checksSection -match 'global\.json') "(sdk $sdkVersion)"
 
   # --- Step 2: fake dotnet harness for live progress and build.log non-disclosure ---
   $fakeBin = Join-Path $work 'fake-bin'
@@ -169,20 +169,17 @@ exit $code
   $pathWithFake = "$fakeBin;$env:PATH"
 
   # 2a. Multi-interval live progress with -ProgressSeconds 1 (fast deterministic spacing & case name check).
-  $start1 = Join-Path $work 'start-1s.txt'
   $done1 = Join-Path $work 'done-1s.txt'
   $sentinel1 = 'SENTINEL_BUILD_LOG_1S_SECRET'
   $res1 = Invoke-NodesHarness @('-ProgressSeconds', '1') @{
     PATH = $pathWithFake
     BOSUN_SCRATCH = $childScratch
     BOSUN_FAKE_DOTNET_SLEEP_MS = '3600'
-    BOSUN_FAKE_DOTNET_START_FILE = $start1
     BOSUN_FAKE_DOTNET_DONE_FILE = $done1
     BOSUN_FAKE_DOTNET_SENTINEL = $sentinel1
     BOSUN_FAKE_DOTNET_EXIT = '0'
   } 60000
 
-  $tStart1 = [DateTimeOffset]::Parse((Get-Content -LiteralPath $start1 -Raw).Trim())
   $tDone1 = [DateTimeOffset]::Parse((Get-Content -LiteralPath $done1 -Raw).Trim())
   $prog1 = @($res1.Stdout | Where-Object { $_.Text -match '^\s*building with Directory\.Build\.rsp:\s+(\d+)\s+s elapsed$' })
   $liveBeforeDone1 = @($prog1 | Where-Object { $_.TimestampUtc -lt $tDone1 })
