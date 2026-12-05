@@ -76,9 +76,10 @@ function Invoke-NodesHarness([string[]]$extraArgs, [hashtable]$extraEnv, [int]$t
   $proc = [Diagnostics.Process]::new()
   $proc.StartInfo = $psi
   $capture = [BosunNodesLineCapture]::new()
-  $null = $proc.Start()
-  $capture.Attach($proc)
+  $started = $false
   try {
+    $started = $proc.Start()
+    $capture.Attach($proc)
     $deadline = [DateTimeOffset]::UtcNow.AddMilliseconds($timeoutMs)
     $exited = $false
     while ([DateTimeOffset]::UtcNow -lt $deadline) {
@@ -101,7 +102,7 @@ function Invoke-NodesHarness([string[]]$extraArgs, [hashtable]$extraEnv, [int]$t
       Stderr = $capture.GetStderr()
     }
   } finally {
-    if (-not $proc.HasExited) { Stop-ProcessTree $proc.Id }
+    if ($started -and -not $proc.HasExited) { Stop-ProcessTree $proc.Id }
     $proc.Dispose()
   }
 }
