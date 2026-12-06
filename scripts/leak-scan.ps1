@@ -84,7 +84,7 @@ function Read-FindingsRecord([string]$path) {
     if ($entry -isnot [Collections.IDictionary] -or
         $entry['id'] -isnot [string] -or $entry['id'] -cnotmatch '^[0-9a-f]{64}$' -or
         $map.ContainsKey($entry['id']) -or
-        $entry['category'] -notin @('secret', 'deny', 'machine-path') -or
+        $entry['category'] -notin @('secret', 'deny') -or
         $entry['commit'] -isnot [string] -or
         $entry['place'] -isnot [string] -or
         $entry['rule'] -isnot [string] -or
@@ -430,7 +430,7 @@ if ($deny.Count -and $outgoing.Count) {
           $number++
           if (-not (Test-Deny $text)) { continue }
           $seen[$text] = 1 + [int]$seen[$text]
-          if ($seen[$text] -gt [int]$had[$text]) { Add-Finding $c $path "$number" 'deny-list entry' '' 'deny'; $reported = $true; break }
+          if ($seen[$text] -gt [int]$had[$text]) { Add-Finding $c $path "$number" 'deny-list entry' '' 'deny'; $reported = $true }
         }
         if ($reported) { break }
       }
@@ -449,8 +449,8 @@ if ($deny.Count -and $outgoing.Count) {
 # and all are scanned by one gitleaks run (Invoke-SecretScans), so a history of thousands of commits starts one
 # scanner, not thousands. Each finding's secret is kept from every path shown.
 $secretQueue = [Collections.Generic.List[object]]::new()
-function Find-SecretsIn([byte[]]$bytes, [string]$commit, [string]$path, [string]$place, [string]$what) {
-  $secretQueue.Add([pscustomobject]@{ Bytes = $bytes; Commit = $commit; Path = $path; Place = $place; What = $what })
+function Find-SecretsIn([byte[]]$bytes, [string]$commit, [string]$path, [string]$place, [string]$what, [string]$rawIdPath = '') {
+  $secretQueue.Add([pscustomobject]@{ Bytes = $bytes; Commit = $commit; Path = $path; Place = $place; What = $what; RawIdPath = $rawIdPath })
 }
 # The queued objects go to gitleaks as one stream, each followed by a blank line so no line runs into the next object,
 # and each finding's line number is mapped back to the object it falls in and its own line there.
@@ -483,7 +483,7 @@ function Invoke-SecretScans {
     $lineThere = $at - $starts[[Math]::Max(0, $n)] + 1
     $fingerprint = "$($item.Commit):$(if ($item.Path) { $item.Path } else { $item.Place }):$($f.RuleID):$lineThere"
     if ($ignored.Contains($fingerprint)) { continue }
-    Add-Finding $item.Commit $item.Path "$(if ($item.Path) { $lineThere } else { $item.Place })" "secret ($($f.RuleID)) in $($item.What)" $fingerprint 'secret'
+    Add-Finding $item.Commit $item.Path "$(if ($item.Path) { $lineThere } else { $item.Place })" "secret ($($f.RuleID)) in $($item.What)" $fingerprint 'secret' $item.RawIdPath
   }
 }
 # Files whose content git leaves out of the patch, by git's own judgement (`diff-tree --numstat` gives "-" for them):
@@ -519,7 +519,10 @@ foreach ($c in $outgoing) {
   if ($newPaths.Count) { Find-SecretsIn ([Text.Encoding]::UTF8.GetBytes(($newPaths -join "`n"))) $c $null 'a file or folder name' 'a path it adds' }
 }
 # Ref names (a lightweight tag adds no object, so its name is the only thing it publishes).
-foreach ($ref in $refNames) { Find-SecretsIn ([Text.Encoding]::UTF8.GetBytes($ref.Name)) $ref.Sha $null 'the name of the ref pushing this tip' 'its name' }
+foreach ($ref in $refNames) {
+  $rawRef = if ($ref.PSObject.Properties['RawNameBytes'] -and $ref.RawNameBytes) { $ref.RawNameBytes } else { [Text.Encoding]::UTF8.GetBytes($ref.Name) }
+  Find-SecretsIn $rawRef $ref.Sha $null 'the name of the ref pushing this tip' 'its name' ([Convert]::ToHexString($rawRef))
+}
 # What a tag's objects are walked without: in a push, everything the destination has; in a history scan, the commit
 # the tag peels to, whose history the commit scan above already read, so only the tag chain and any tree or file a
 # tag publishes directly are left.
@@ -592,10 +595,11 @@ if ($RecordPath) {
   $currentById = @{}
   foreach ($f in $failed) {
     $cat = if ($f.Category) { $f.Category } else { 'secret' }
+    if ($cat -notin @('secret', 'deny')) { continue }
     $rawPath = if ($null -ne $f.RawIdPath) { "$($f.RawIdPath)" } else { '' }
     $rawPlace = if ($null -ne $f.Place) { "$($f.Place)" } else { '' }
     $rawFp = if ($null -ne $f.Fingerprint) { "$($f.Fingerprint)" } else { '' }
-    $idBytes = [Text.UTF8Encoding]::new($false).GetBytes((@($cat, "$($f.Commit)", $rawPath, $rawPlace, "$($f.What)", $rawFp) -join "`0"))
+    $idBytes = [Text.UTF8Encoding]::new($false).GetBytes((@("$($f.Commit)", $rawPath, $rawPlace, "$($f.What)", $rawFp) -join "`0"))
     $id = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($idBytes)).ToLowerInvariant()
     if ($currentById.ContainsKey($id)) { continue }
     $pathHidden = $f.Path -and (Test-Sensitive $f.Path)

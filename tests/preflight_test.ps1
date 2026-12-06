@@ -499,6 +499,20 @@ try {
   $r = Preflight "$(Protection 'gh-claimed-present' $realNonEmptyChecks);$system" @('-Only', 'protection', '-Repo', $policyRepo)
   Check ($r.Code -eq 0) 'claimed required check present in required_status_checks passes'
 
+  # Completion gaps 1 & 2: extra GitHub check when workflow names checks, empty policy line before on:, malformed checks entry.
+  $realExtraChecks = [ordered]@{ required_status_checks = @{ strict = $true; contexts = @('Plan gates', 'Extra gate'); checks = @(@{ context = 'Plan gates'; app_id = 15368 }, @{ context = 'Extra gate'; app_id = 15368 }) }; enforce_admins = @{ enabled = $true }; allow_force_pushes = @{ enabled = $false }; allow_deletions = @{ enabled = $false } } | ConvertTo-Json -Depth 6 -Compress
+  $r = Preflight "$(Protection 'gh-claimed-extra' $realExtraChecks);$system" @('-Only', 'protection', '-Repo', $policyRepo)
+  Check ($r.Code -eq 1 -and $r.Text -match 'Extra gate') 'extra GitHub required check not declared in plan.yml fails naming it'
+
+  Set-Content $policyWf "name: plan`n# Required checks on main:`non:`n  push:`n" -Encoding utf8
+  $r = Preflight "$(Protection 'gh-policy-empty-nextline' $realNullChecks);$system" @('-Only', 'protection', '-Repo', $policyRepo)
+  Check ($r.Code -eq 1 -and $r.Text -match 'empty') 'empty Required checks on main declaration does not consume next line and fails'
+
+  Set-Content $policyWf "name: plan`n# Required checks on main: none`n" -Encoding utf8
+  $malformedChecksEntry = [ordered]@{ required_status_checks = @{ strict = $false; checks = @(@{}) }; enforce_admins = @{ enabled = $true }; allow_force_pushes = @{ enabled = $false }; allow_deletions = @{ enabled = $false } } | ConvertTo-Json -Depth 6 -Compress
+  $r = Preflight "$(Protection 'gh-malformed-checks-entry' $malformedChecksEntry);$system" @('-Only', 'protection', '-Repo', $policyRepo)
+  Check ($r.Code -eq 1 -and $r.Text -match 'malformed entry') 'malformed checks entry ({}) fails with diagnostic instead of satisfying none'
+
   # A probe that hangs is stopped at its limit, with its whole tree.
   $marker = "-n 41 -w 1000 127.0.0.$((Get-Random -Maximum 200) + 2)"
   $d = Tool 'gh-hang' 'gh' "`"%SystemRoot%\System32\PING.EXE`" $marker >nul"

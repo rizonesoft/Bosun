@@ -362,7 +362,7 @@ function Test-Protection {
   if (Test-Path -LiteralPath $planWorkflow -PathType Leaf) {
     try { $planText = [IO.File]::ReadAllText($planWorkflow, [Text.UTF8Encoding]::new($false, $true)) }
     catch { Fail "plan workflow (.github/workflows/plan.yml) could not be read: $($_.Exception.Message)" 'fix the unreadable workflow file and run preflight again'; return }
-    $policyMatches = [regex]::Matches($planText, '(?m)^#\s*Required checks on main:\s*(.*)$')
+    $policyMatches = [regex]::Matches($planText, '(?m)^#[ \t]*Required checks on main:[ \t]*([^\r\n]*)$')
     if ($policyMatches.Count -ne 1) {
       Fail "plan workflow (.github/workflows/plan.yml) is missing or repeats its '# Required checks on main: ...' policy declaration" "declare exactly one '# Required checks on main: none' (or comma-separated check names) line in .github/workflows/plan.yml"
       return
@@ -397,10 +397,12 @@ function Test-Protection {
           return
         }
         foreach ($entry in $rsc['checks']) {
-          if ($entry -is [Collections.IDictionary] -and $entry['context'] -is [string] -and $entry['context'].Trim()) {
-            $ctx = $entry['context'].Trim()
-            if ($effectiveSet.Add($ctx)) { $effective.Add($ctx) }
+          if ($entry -isnot [Collections.IDictionary] -or $entry['context'] -isnot [string] -or -not $entry['context'].Trim()) {
+            Fail "main's protection returned a malformed entry in required_status_checks.checks" $unread
+            return
           }
+          $ctx = $entry['context'].Trim()
+          if ($effectiveSet.Add($ctx)) { $effective.Add($ctx) }
         }
       }
       if ($rsc.Contains('contexts') -and $null -ne $rsc['contexts']) {
@@ -409,10 +411,12 @@ function Test-Protection {
           return
         }
         foreach ($ctx in $rsc['contexts']) {
-          if ($ctx -is [string] -and $ctx.Trim()) {
-            $trimmed = $ctx.Trim()
-            if ($effectiveSet.Add($trimmed)) { $effective.Add($trimmed) }
+          if ($ctx -isnot [string] -or -not $ctx.Trim()) {
+            Fail "main's protection returned a malformed entry in required_status_checks.contexts" $unread
+            return
           }
+          $trimmed = $ctx.Trim()
+          if ($effectiveSet.Add($trimmed)) { $effective.Add($trimmed) }
         }
       }
     }
@@ -423,9 +427,16 @@ function Test-Protection {
       }
     } else {
       $claimed = @($parts | Select-Object -Unique)
+      $claimedSet = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+      foreach ($c in $claimed) { [void]$claimedSet.Add($c) }
       $missing = @($claimed | Where-Object { -not $effectiveSet.Contains($_) })
       if ($missing.Count -gt 0) {
         Fail "plan workflow claims required check(s) on main missing from GitHub branch protection: $($missing -join ', ')" "add the missing required status check(s) to main's branch protection or update '# Required checks on main:' in .github/workflows/plan.yml"
+        return
+      }
+      $extra = @($effective | Where-Object { -not $claimedSet.Contains($_) })
+      if ($extra.Count -gt 0) {
+        Fail "main's protection requires status check(s) not declared in plan workflow: $($extra -join ', ')" "either remove the extra required status check(s) from main's branch protection or list them in '# Required checks on main:' in .github/workflows/plan.yml"
         return
       }
     }

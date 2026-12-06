@@ -84,7 +84,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -eu
-          out="$RUNNER_TEMP/secret-findings.json"
+          out="$RUNNER_TEMP/prev-findings.json"
           repo="${{ github.repository }}"
           artifact_id=""
           run_ids="$(gh api --paginate "repos/$repo/actions/workflows/plan.yml/runs?branch=main&status=completed&per_page=100" --jq ".workflow_runs[] | select((.event == \"push\" or .event == \"schedule\" or .event == \"workflow_dispatch\") and .head_repository.full_name == \"$repo\") | .id")"
@@ -99,12 +99,34 @@ jobs:
             zip="$RUNNER_TEMP/prev-findings.zip"
             gh api "repos/$repo/actions/artifacts/$artifact_id/zip" > "$zip"
             unzip -oq "$zip" -d "$RUNNER_TEMP/prev-findings"
-            if [ -f "$RUNNER_TEMP/prev-findings/secret-findings.json" ]; then
-              cp "$RUNNER_TEMP/prev-findings/secret-findings.json" "$out"
+            if [ ! -f "$RUNNER_TEMP/prev-findings/secret-findings.json" ]; then
+              echo "plan: previous secret-history-findings artifact $artifact_id is missing secret-findings.json" >&2
+              exit 1
             fi
+            cp "$RUNNER_TEMP/prev-findings/secret-findings.json" "$out"
           fi
       - name: Scan every commit, tag and published file for secrets
-        run: pwsh scripts/leak-scan.ps1 -All -RecordPath "$RUNNER_TEMP/secret-findings.json"
+        run: |
+          set -eu
+          work="$RUNNER_TEMP/scan-findings-work.json"
+          out="$RUNNER_TEMP/secret-findings.json"
+          rm -f "$work" "$out"
+          before_inode=""
+          if [ -f "$RUNNER_TEMP/prev-findings.json" ]; then
+            cp "$RUNNER_TEMP/prev-findings.json" "$work"
+            before_inode="$(stat -c '%i:%Y' "$work")"
+          fi
+          set +e
+          pwsh scripts/leak-scan.ps1 -All -RecordPath "$work"
+          code=$?
+          set -e
+          if [ -f "$work" ]; then
+            after_inode="$(stat -c '%i:%Y' "$work")"
+            if [ -z "$before_inode" ] || [ "$after_inode" != "$before_inode" ]; then
+              mv "$work" "$out"
+            fi
+          fi
+          exit $code
       - name: Upload redacted findings record
         if: always()
         uses: actions/upload-artifact@v4

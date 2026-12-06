@@ -63,6 +63,12 @@ try {
   $doc1 = try { $rawRec1 | ConvertFrom-Json -ErrorAction Stop } catch { $null }
   Check 'refused scan exiting 1 writes valid redacted JSON artifact holding both planted findings' ($null -ne $doc1 -and $doc1.schema_version -eq 1 -and @($doc1.findings).Count -eq 2 -and -not $rec1Leaked)
   Check 'both initial findings are open with occurrences = 1 and 64-char SHA-256 ids' ($null -ne $doc1 -and @($doc1.findings | Where-Object { $_.resolution -eq 'open' -and $_.occurrences -eq 1 -and $_.id -match '^[0-9a-f]{64}$' }).Count -eq 2)
+  # Independently verify the SHA-256 ID formula: (commit, raw_path, raw_place, rule, fingerprint) joined by NUL.
+  $expectedFp = "${introduced}:config.txt:github-pat:1"
+  $expectedIdBytes = [Text.UTF8Encoding]::new($false).GetBytes((@($introduced, 'config.txt', '1', 'secret (github-pat)', $expectedFp) -join "`0"))
+  $expectedId = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($expectedIdBytes)).ToLowerInvariant()
+  $fIntro1 = @($doc1.findings | Where-Object { $_.commit -eq $introduced })
+  Check 'finding ID matches independently computed SHA-256 of (commit, raw_path, raw_place, rule, fingerprint)' ($fIntro1.Count -eq 1 -and $fIntro1[0].id -eq $expectedId)
 
   # 2. Fresh-directory carry-over + dedup + partial -Range / failed scan preservation + tip-removed stays open.
   $dir2 = Join-Path $work 'artifact-run-2'
@@ -190,6 +196,43 @@ try {
   $noFpOut = & $pwsh -NoProfile -File (Join-Path $cleanRepo 'scripts/leak-scan.ps1') -All -RecordPath $noFpRec 2>&1 | Out-String; $codeNoFp = $LASTEXITCODE
   Check 'valid JSON omitting only the fingerprint key exits 1 and preserves file byte-for-byte' ($codeNoFp -eq 1 -and $noFpOut -match 'malformed or duplicate' -and [IO.File]::ReadAllText($noFpRec) -eq $noFpJson)
 
+  $badCatRec = Join-Path $work 'bad-cat-findings.json'
+  $badCatJson = (@{ schema_version = 1; findings = @(
+    @{ id = ('e' * 64); category = 'machine-path'; commit = $introduced; place = 'a.txt:1'; rule = 'machine path'; fingerprint = $null; occurrences = 1; resolution = 'open' }
+  ) } | ConvertTo-Json -Depth 6)
+  [IO.File]::WriteAllText($badCatRec, $badCatJson, [Text.UTF8Encoding]::new($false))
+  $badCatHashBefore = (Get-FileHash -LiteralPath $badCatRec -Algorithm SHA256).Hash
+  $badCatOut = & $pwsh -NoProfile -File (Join-Path $cleanRepo 'scripts/leak-scan.ps1') -All -RecordPath $badCatRec 2>&1 | Out-String; $codeBadCat = $LASTEXITCODE
+  $badCatHashAfter = (Get-FileHash -LiteralPath $badCatRec -Algorithm SHA256).Hash
+  Check 'unsupported category (machine-path) exits 1 and preserves file SHA-256' ($codeBadCat -eq 1 -and $badCatOut -match 'malformed or duplicate' -and $badCatHashBefore -eq $badCatHashAfter)
+
+  # Two deny lines in one file + two secret-bearing refs pointing at the same SHA retain distinct stable IDs across two scans.
+  $multiRepo = Join-Path $work 'multi-distinct'
+  git init -q $multiRepo
+  New-Item -ItemType Directory -Path (Join-Path $multiRepo 'scripts') | Out-Null
+  Copy-Item -LiteralPath (Join-Path $repoRoot 'scripts/leak-scan.ps1') -Destination (Join-Path $multiRepo 'scripts/leak-scan.ps1')
+  Save $multiRepo '.private/deny-list.txt' "$denyWord`n"
+  Save $multiRepo 'two-lines.txt' "line1 $denyWord`nline2 $denyWord`n"
+  git -C $multiRepo add 'two-lines.txt'; git -C $multiRepo commit -q -m 'two deny lines'
+  $multiSha = "$(git -C $multiRepo rev-parse HEAD)"
+  git -C $multiRepo branch "ref-a-$token" $multiSha
+  git -C $multiRepo branch "ref-b-$token" $multiSha
+  $multiRec = Join-Path $work 'multi-distinct.json'
+  $null = & $pwsh -NoProfile -File (Join-Path $multiRepo 'scripts/leak-scan.ps1') -All -RecordPath $multiRec 2>&1; $codeM1 = $LASTEXITCODE
+  $null = & $pwsh -NoProfile -File (Join-Path $multiRepo 'scripts/leak-scan.ps1') -All -RecordPath $multiRec 2>&1; $codeM2 = $LASTEXITCODE
+  $multiRaw = [IO.File]::ReadAllText($multiRec)
+  $multiDoc = $multiRaw | ConvertFrom-Json
+  $denyLineFindings = @($multiDoc.findings | Where-Object { $_.category -eq 'deny' -and $_.rule -eq 'deny-list entry' })
+  $secretRefFindings = @($multiDoc.findings | Where-Object { $_.category -eq 'secret' -and $_.rule -match 'in its name' })
+  Check 'two deny lines in one file produce two distinct stable records with occurrences = 2' (
+    $codeM1 -eq 1 -and $codeM2 -eq 1 -and -not $multiRaw.Contains($denyWord) -and
+    $denyLineFindings.Count -eq 2 -and $denyLineFindings[0].id -ne $denyLineFindings[1].id -and
+    @($denyLineFindings | Where-Object { $_.occurrences -eq 2 }).Count -eq 2)
+  Check 'two secret-bearing refs at the same SHA produce two distinct stable redacted records with occurrences = 2' (
+    -not $multiRaw.Contains($token) -and -not $multiRaw.Contains($token.Substring(4, 12)) -and
+    $secretRefFindings.Count -eq 2 -and $secretRefFindings[0].id -ne $secretRefFindings[1].id -and
+    @($secretRefFindings | Where-Object { $_.occurrences -eq 2 }).Count -eq 2)
+
   # Carried-forward unseen finding whose place/fingerprint becomes sensitive under current deny list is redacted on merge.
   $carryRec = Join-Path $work 'carry-redact.json'
   $carrySeed = [ordered]@{
@@ -253,8 +296,11 @@ try {
   $wf = [IO.File]::ReadAllText((Join-Path $repoRoot '.github/workflows/plan.yml'))
   Check 'plan.yml defines a weekly schedule cron trigger' ($wf -match "(?m)^\s+schedule:\s*\r?\n(?:\s+#.*\r?\n)*\s+-\s+cron:\s*'0 4 \* \* 1'")
   Check 'plan.yml installs gitleaks 8.30.1 with strict SHA-256 verification' ($wf -match 'v8\.30\.1/gitleaks_8\.30\.1_linux_x64\.tar\.gz' -and $wf -match 'sha256sum --check --strict')
-  Check 'plan.yml passes matching -RecordPath and upload-artifact path with if: always() and separate PR artifact name' (
-    $wf -match 'leak-scan\.ps1 -All -RecordPath "\$RUNNER_TEMP/secret-findings\.json"' -and
+  Check 'plan.yml passes matching -RecordPath and upload-artifact path with if: always(), checks restore member, and separates PR artifact name' (
+    $wf -match 'leak-scan\.ps1 -All -RecordPath "\$work"' -and
+    $wf -match 'if \[ ! -f "\$RUNNER_TEMP/prev-findings/secret-findings\.json" \]' -and
+    $wf -match 'before_inode=' -and
+    $wf -match 'mv "\$work" "\$out"' -and
     $wf -match 'if: always\(\)' -and
     $wf -match 'actions/upload-artifact@v4' -and
     $wf -match 'secret-history-findings-pr' -and
@@ -281,6 +327,11 @@ try {
   [IO.File]::WriteAllText($sameJson, '{"tag_name":"v8.30.1"}', [Text.UTF8Encoding]::new($false))
   $outSame = & $pwsh -NoProfile -File $pinScript -PinnedVersion '8.30.1' -ReleaseUrl (ConvertTo-FileUri $sameJson) 2>&1 | Out-String; $codeSame = $LASTEXITCODE
   Check 'check-gitleaks-pin reports up-to-date for adopted 8.30.1 with no upgrade notice' ($codeSame -eq 0 -and $outSame -match 'up-to-date' -and $outSame -notmatch 'notice: newer') "($outSame)"
+
+  $olderJson = Join-Path $work 'release-older.json'
+  [IO.File]::WriteAllText($olderJson, '{"tag_name":"v8.29.0"}', [Text.UTF8Encoding]::new($false))
+  $outOlder = & $pwsh -NoProfile -File $pinScript -PinnedVersion '8.30.1' -ReleaseUrl (ConvertTo-FileUri $olderJson) 2>&1 | Out-String; $codeOlder = $LASTEXITCODE
+  Check 'check-gitleaks-pin reports ahead-of-upstream advisory when upstream is below pin' ($codeOlder -eq 0 -and $outOlder -match 'ahead of upstream' -and $outOlder -match '8\.30\.1' -and $outOlder -match '8\.29\.0' -and $outOlder -notmatch 'up-to-date') "($outOlder)"
 
   $outUnavail = & $pwsh -NoProfile -File $pinScript -PinnedVersion '8.30.1' -ReleaseUrl 'http://127.0.0.1:1/unreachable' -TimeoutSeconds 2 2>&1 | Out-String; $codeUnavail = $LASTEXITCODE
   Check 'check-gitleaks-pin logs warning and exits 0 when upstream is unavailable' ($codeUnavail -eq 0 -and $outUnavail -match 'warning:' -and $outUnavail -match '8\.30\.1')

@@ -61,6 +61,10 @@ if ($latest -gt $pinned) {
   $msg = "check-gitleaks-pin: notice: newer gitleaks $latestStr is available (pinned: $pinnedStr); review checksums and update the SHA-256 pin manually (never auto-upgraded)"
   [Console]::Out.WriteLine($msg)
   if ($env:GITHUB_ACTIONS -eq 'true') { [Console]::Out.WriteLine("::notice::$msg") }
+} elseif ($latest -lt $pinned) {
+  $msg = "check-gitleaks-pin: notice: pinned gitleaks $pinnedStr is ahead of upstream $latestStr (upstream release may have been withdrawn); keeping pinned gitleaks $pinnedStr"
+  [Console]::Out.WriteLine($msg)
+  if ($env:GITHUB_ACTIONS -eq 'true') { [Console]::Out.WriteLine("::notice::$msg") }
 } else {
   [Console]::Out.WriteLine("check-gitleaks-pin: up-to-date: pinned gitleaks $pinnedStr matches upstream $latestStr")
 }
