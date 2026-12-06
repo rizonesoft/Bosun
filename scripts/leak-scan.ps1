@@ -66,11 +66,17 @@ function Read-FindingsRecord([string]$path) {
     Stop-Scan "the findings record ($path) has an invalid schema"
   }
   foreach ($entry in $doc['findings']) {
-    if ($entry -isnot [Collections.IDictionary] -or $entry['id'] -isnot [string] -or -not $entry['id'].Trim() -or
+    if ($entry -isnot [Collections.IDictionary] -or
+        $entry['id'] -isnot [string] -or $entry['id'] -cnotmatch '^[0-9a-f]{64}$' -or
+        $map.ContainsKey($entry['id']) -or
         $entry['category'] -notin @('secret', 'deny', 'machine-path') -or
-        $entry['resolution'] -isnot [string] -or -not $entry['resolution'].Trim() -or
+        $entry['commit'] -isnot [string] -or
+        $entry['place'] -isnot [string] -or
+        $entry['rule'] -isnot [string] -or
+        ($null -ne $entry['fingerprint'] -and $entry['fingerprint'] -isnot [string]) -or
+        $entry['resolution'] -notin @('open', 'resolved') -or
         (($entry['occurrences'] -isnot [int] -and $entry['occurrences'] -isnot [long]) -or [int]$entry['occurrences'] -lt 1)) {
-      Stop-Scan "the findings record ($path) contains a malformed finding entry"
+      Stop-Scan "the findings record ($path) contains a malformed or duplicate finding entry"
     }
     $map[$entry['id']] = $entry
   }
@@ -219,9 +225,11 @@ function Get-Folded([string]$value) {
 }
 $denyPath = Join-Path $repoRoot '.private' 'deny-list.txt'
 $deny = @()
+$denyLoaded = $false
 if (Test-Path -LiteralPath $denyPath) {
   try { $text = [IO.File]::ReadAllText($denyPath, [Text.UTF8Encoding]::new($false, $true)) }
   catch { Stop-Scan 'the deny list (.private/deny-list.txt) exists but could not be read' }
+  $denyLoaded = $true
   # A comment is a line whose first character is #, tested on the line as written, so an indented `  # name` is an
   # entry. An entry's surrounding whitespace is removed, so a stray space never narrows a match.
   $deny = @($text -split "`r?`n" | Where-Object { -not $_.StartsWith('#') } | ForEach-Object { $_.Trim() } | Where-Object { $_ } | ForEach-Object { Get-Folded $_ })
@@ -521,7 +529,7 @@ if ($deny.Count) {
   # One check of every ref name, by its bytes: git's own when it gave them on standard input, else -Updates in UTF-8.
   if (-not $stdinBytes -and $Updates) { $stdinBytes = [Text.UTF8Encoding]::new($false).GetBytes(($Updates -join "`n")) }
   # A history scan has no ref lines: each ref it read (-All) is checked by its name as git lists it.
-  if ($history) { foreach ($ref in $refNames) { if (Test-Deny $ref.Name) { Add-Finding $ref.Sha $null 'the name of the ref pushing this tip' 'deny-list entry (in its name)' '' 'deny' $ref.Name } } }
+  if ($history) { foreach ($ref in $refNames) { if (Test-Deny $ref.Name) { Add-Finding $ref.Sha $null 'the name of the ref pushing this tip' 'deny-list entry (in its name)' '' 'deny' ([Convert]::ToHexString([Text.Encoding]::UTF8.GetBytes($ref.Name))) } } }
   if ($stdinBytes) {
     foreach ($line in (Split-Bytes $stdinBytes 10)) {
       $fields = Split-Bytes $line 32
@@ -588,52 +596,70 @@ if ($RecordPath) {
       resolution = 'open'
     }
   }
-  $denyRan = Test-Path -LiteralPath $denyPath
-  $merged = @{}
-  foreach ($id in $existingRecords.Keys) {
-    $prev = $existingRecords[$id]
-    if ($currentById.ContainsKey($id)) {
-      $cur = $currentById[$id]
-      $cur['occurrences'] = [int]$prev['occurrences'] + 1
-      $cur['resolution'] = 'open'
-      $merged[$id] = $cur
-    } else {
-      $prevCat = "$($prev['category'])"
-      $prevRes = "$($prev['resolution'])"
-      $covered = [bool]$All -and (($prevCat -eq 'secret') -or ($prevCat -eq 'deny' -and $denyRan))
-      $nextRes = if ($covered -and $prevRes -eq 'open') { 'resolved' } else { $prevRes }
-      $merged[$id] = [ordered]@{
-        id = "$($prev['id'])"
-        category = $prevCat
-        commit = "$($prev['commit'])"
-        place = "$($prev['place'])"
-        rule = "$($prev['rule'])"
-        fingerprint = $prev['fingerprint']
-        occurrences = [int]$prev['occurrences']
-        resolution = $nextRes
-      }
-    }
-  }
-  foreach ($id in $currentById.Keys) {
-    if (-not $merged.ContainsKey($id)) { $merged[$id] = $currentById[$id] }
-  }
-  $orderedFindings = @($merged.Keys | Sort-Object | ForEach-Object { $merged[$_] })
-  $payload = [ordered]@{
-    schema_version = 1
-    updated_at = [DateTimeOffset]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
-    findings = $orderedFindings
-  }
-  $jsonOut = $payload | ConvertTo-Json -Depth 6
   $fullRecordPath = [IO.Path]::GetFullPath($RecordPath)
   $parentDir = Split-Path -Parent $fullRecordPath
+  $lockPath = "$fullRecordPath.lock"
+  $lockStream = $null
   $tmpPath = "$fullRecordPath.$PID.$([guid]::NewGuid().ToString('N')).tmp"
   try {
     if ($parentDir -and -not (Test-Path -LiteralPath $parentDir)) { New-Item -ItemType Directory -Force -Path $parentDir | Out-Null }
+    $deadline = [DateTimeOffset]::UtcNow.AddSeconds(10)
+    while ($null -eq $lockStream) {
+      try { $lockStream = [IO.File]::Open($lockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None) }
+      catch [IO.IOException] {
+        if ([DateTimeOffset]::UtcNow -ge $deadline) { throw }
+        Start-Sleep -Milliseconds 50
+      }
+    }
+    $latestExisting = Read-FindingsRecord $fullRecordPath
+    $merged = @{}
+    foreach ($id in $latestExisting.Keys) {
+      $prev = $latestExisting[$id]
+      if ($currentById.ContainsKey($id)) {
+        $cur = $currentById[$id]
+        $cur['occurrences'] = [int]$prev['occurrences'] + 1
+        $cur['resolution'] = 'open'
+        $merged[$id] = $cur
+      } else {
+        $prevCat = "$($prev['category'])"
+        $prevRes = "$($prev['resolution'])"
+        $covered = [bool]$All -and (($prevCat -eq 'secret') -or ($prevCat -eq 'deny' -and $denyLoaded))
+        $nextRes = if ($covered -and $prevRes -eq 'open') { 'resolved' } else { $prevRes }
+        $prevPlace = "$($prev['place'])"
+        $prevFp = $prev['fingerprint']
+        $prevPlaceSensitive = Test-Sensitive $prevPlace
+        $safePrevPlace = if ($prevPlaceSensitive) { 'a path' } else { $prevPlace }
+        $safePrevFp = if ($null -eq $prevFp -or $prevPlaceSensitive -or (Test-Sensitive "$prevFp")) { $null } else { "$prevFp" }
+        $merged[$id] = [ordered]@{
+          id = "$($prev['id'])"
+          category = $prevCat
+          commit = "$($prev['commit'])"
+          place = $safePrevPlace
+          rule = "$($prev['rule'])"
+          fingerprint = $safePrevFp
+          occurrences = [int]$prev['occurrences']
+          resolution = $nextRes
+        }
+      }
+    }
+    foreach ($id in $currentById.Keys) {
+      if (-not $merged.ContainsKey($id)) { $merged[$id] = $currentById[$id] }
+    }
+    $orderedFindings = @($merged.Keys | Sort-Object | ForEach-Object { $merged[$_] })
+    $payload = [ordered]@{
+      schema_version = 1
+      updated_at = [DateTimeOffset]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+      findings = $orderedFindings
+    }
+    $jsonOut = $payload | ConvertTo-Json -Depth 6
     [IO.File]::WriteAllText($tmpPath, $jsonOut + "`n", [Text.UTF8Encoding]::new($false))
     [IO.File]::Move($tmpPath, $fullRecordPath, $true)
   } catch {
     Remove-Item -LiteralPath $tmpPath -Force -ErrorAction Ignore
     Stop-Scan "the findings record ($RecordPath) could not be written: $($_.Exception.Message)"
+  } finally {
+    if ($null -ne $lockStream) { $lockStream.Dispose() }
+    Remove-Item -LiteralPath $lockPath -Force -ErrorAction Ignore
   }
 }
 if ($failed.Count) {

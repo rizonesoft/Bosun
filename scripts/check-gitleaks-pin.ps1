@@ -39,7 +39,9 @@ try {
     $release = $rawJson | ConvertFrom-Json -ErrorAction Stop
   } else {
     $headers = @{ 'User-Agent' = 'Bosun-gitleaks-pin-check'; 'Accept' = 'application/vnd.github+json' }
-    if ($env:GH_TOKEN) { $headers['Authorization'] = "Bearer $($env:GH_TOKEN)" }
+    if ($env:GH_TOKEN -and $uri.Scheme -ieq 'https' -and $uri.Host -ieq 'api.github.com') {
+      $headers['Authorization'] = "Bearer $($env:GH_TOKEN)"
+    }
     $release = Invoke-RestMethod -Uri $ReleaseUrl -Headers $headers -TimeoutSec $TimeoutSeconds -ErrorAction Stop
   }
 } catch {

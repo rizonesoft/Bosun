@@ -158,11 +158,76 @@ try {
     $denyPathFindings.Count -eq 2 -and $denyPathFindings[0].id -ne $denyPathFindings[1].id -and
     @($denyPathFindings | Where-Object { $_.place -eq 'a path' -and $_.occurrences -eq 2 }).Count -eq 2)
 
-  # 5. Corrupt-read and unwritable-write failures exit 1 leaving prior record intact and no .tmp files behind.
+  # 5. Corrupt-read, valid-JSON malformed/duplicate entries, and unwritable-write failures exit 1 leaving prior record intact.
   $corruptRec = Join-Path $work 'corrupt-findings.json'
   [IO.File]::WriteAllText($corruptRec, '{ not valid json', [Text.UTF8Encoding]::new($false))
   $corruptOut = & $pwsh -NoProfile -File (Join-Path $cleanRepo 'scripts/leak-scan.ps1') -All -RecordPath $corruptRec 2>&1 | Out-String; $codeCorrupt = $LASTEXITCODE
   Check 'corrupt existing -RecordPath exits 1 with diagnostic and leaves file untouched' ($codeCorrupt -eq 1 -and $corruptOut -match 'could not be read|invalid|malformed' -and [IO.File]::ReadAllText($corruptRec) -eq '{ not valid json')
+
+  $dupId = 'b' * 64
+  $dupRec = Join-Path $work 'dup-findings.json'
+  $dupJson = (@{ schema_version = 1; findings = @(
+    @{ id = $dupId; category = 'secret'; commit = $introduced; place = 'a.txt:1'; rule = 'r'; fingerprint = $null; occurrences = 1; resolution = 'open' },
+    @{ id = $dupId; category = 'secret'; commit = $introduced; place = 'a.txt:1'; rule = 'r'; fingerprint = $null; occurrences = 1; resolution = 'open' }
+  ) } | ConvertTo-Json -Depth 6)
+  [IO.File]::WriteAllText($dupRec, $dupJson, [Text.UTF8Encoding]::new($false))
+  $dupOut = & $pwsh -NoProfile -File (Join-Path $cleanRepo 'scripts/leak-scan.ps1') -All -RecordPath $dupRec 2>&1 | Out-String; $codeDup = $LASTEXITCODE
+  Check 'valid JSON with duplicate IDs exits 1 and preserves file byte-for-byte' ($codeDup -eq 1 -and $dupOut -match 'malformed or duplicate' -and [IO.File]::ReadAllText($dupRec) -eq $dupJson)
+
+  $badSchemaRec = Join-Path $work 'bad-schema-findings.json'
+  $badSchemaJson = (@{ schema_version = 1; findings = @(
+    @{ id = 'not-a-sha256'; category = 'secret'; occurrences = 1; resolution = 'weird' }
+  ) } | ConvertTo-Json -Depth 6)
+  [IO.File]::WriteAllText($badSchemaRec, $badSchemaJson, [Text.UTF8Encoding]::new($false))
+  $badSchemaOut = & $pwsh -NoProfile -File (Join-Path $cleanRepo 'scripts/leak-scan.ps1') -All -RecordPath $badSchemaRec 2>&1 | Out-String; $codeBadSchema = $LASTEXITCODE
+  Check 'valid JSON with malformed entry schema exits 1 and preserves file byte-for-byte' ($codeBadSchema -eq 1 -and $badSchemaOut -match 'malformed or duplicate' -and [IO.File]::ReadAllText($badSchemaRec) -eq $badSchemaJson)
+
+  # Carried-forward unseen finding whose place/fingerprint becomes sensitive under current deny list is redacted on merge.
+  $carryRec = Join-Path $work 'carry-redact.json'
+  $carrySeed = [ordered]@{
+    schema_version = 1
+    updated_at = '2026-12-06T00:00:00Z'
+    findings = @([ordered]@{
+      id = 'c' * 64
+      category = 'secret'
+      commit = $introduced
+      place = "$denyWord/old.txt:1"
+      rule = 'secret (github-pat)'
+      fingerprint = "${introduced}:$denyWord/old.txt:github-pat:1"
+      occurrences = 1
+      resolution = 'open'
+    })
+  }
+  [IO.File]::WriteAllText($carryRec, ($carrySeed | ConvertTo-Json -Depth 6) + "`n", [Text.UTF8Encoding]::new($false))
+  Save $cleanRepo '.private/deny-list.txt' "$denyWord`n"
+  $null = & $pwsh -NoProfile -File (Join-Path $cleanRepo 'scripts/leak-scan.ps1') -All -RecordPath $carryRec 2>&1; $codeCarry = $LASTEXITCODE
+  $carryText = [IO.File]::ReadAllText($carryRec)
+  $carryDoc = $carryText | ConvertFrom-Json
+  Check 'carried-forward unseen finding whose path becomes sensitive is redacted on merge with zero deny bytes' (
+    $codeCarry -eq 0 -and -not $carryText.Contains($denyWord) -and
+    $carryDoc.findings[0].place -eq 'a path' -and $null -eq $carryDoc.findings[0].fingerprint -and $carryDoc.findings[0].resolution -eq 'resolved')
+
+  # Push followed by -All for the same denied ref name deduplicates to one ID (occurrences = 2).
+  $refBare = Join-Path $work 'ref-bare.git'
+  git init -q --bare $refBare
+  $refRepo = Join-Path $work 'ref-repo'
+  git init -q $refRepo
+  New-Item -ItemType Directory -Path (Join-Path $refRepo 'scripts/lib') | Out-Null
+  Copy-Item -LiteralPath (Join-Path $repoRoot 'scripts/leak-scan.ps1') -Destination (Join-Path $refRepo 'scripts/leak-scan.ps1')
+  Copy-Item -LiteralPath (Join-Path $repoRoot 'scripts/machine-path-check.ps1') -Destination (Join-Path $refRepo 'scripts/machine-path-check.ps1')
+  Copy-Item -LiteralPath (Join-Path $repoRoot 'scripts/lib/overlay.ps1') -Destination (Join-Path $refRepo 'scripts/lib/overlay.ps1')
+  Save $refRepo '.private/deny-list.txt' "$denyWord`n"
+  Save $refRepo 'ok.txt' "clean`n"; git -C $refRepo add 'ok.txt'; git -C $refRepo commit -q -m 'ok'
+  $refHead = "$(git -C $refRepo rev-parse HEAD)"
+  git -C $refRepo branch "$denyWord-branch" $refHead
+  git -C $refRepo remote add origin $refBare
+  $refRec = Join-Path $work 'ref-dedup.json'
+  $zeroSha = '0' * 40
+  $null = & $pwsh -NoProfile -File (Join-Path $refRepo 'scripts/leak-scan.ps1') -Remote origin -Updates @("refs/heads/$denyWord-branch $refHead refs/heads/$denyWord-branch $zeroSha") -RecordPath $refRec 2>&1; $codeRefPush = $LASTEXITCODE
+  $null = & $pwsh -NoProfile -File (Join-Path $refRepo 'scripts/leak-scan.ps1') -All -RecordPath $refRec 2>&1; $codeRefAll = $LASTEXITCODE
+  $refDoc = [IO.File]::ReadAllText($refRec) | ConvertFrom-Json
+  $refFindings = @($refDoc.findings | Where-Object { $_.category -eq 'deny' -and $_.rule -eq 'deny-list entry (in its name)' })
+  Check 'denied ref scanned by push then -All produces one canonical ID with occurrences = 2' ($codeRefPush -eq 1 -and $codeRefAll -eq 1 -and $refFindings.Count -eq 1 -and $refFindings[0].occurrences -eq 2)
 
   $dirTarget = Join-Path $work 'record-is-dir'
   New-Item -ItemType Directory -Force -Path $dirTarget | Out-Null
@@ -187,7 +252,10 @@ try {
     $wf -match 'secret-history-findings-pr' -and
     $wf -match 'secret-history-findings' -and
     $wf -match 'path:\s*\$\{\{\s*runner\.temp\s*\}\}/secret-findings\.json')
-  Check 'plan.yml restores prior findings only on non-PR main runs' ($wf -match "github\.event_name != 'pull_request' && github\.ref == 'refs/heads/main'")
+  Check 'plan.yml restores prior findings only from trusted main workflow runs of the base repository with pagination' (
+    $wf -match "github\.event_name != 'pull_request' && github\.ref == 'refs/heads/main'" -and
+    $wf -match 'gh api --paginate "repos/\$repo/actions/workflows/plan\.yml/runs\?branch=main&status=completed&per_page=100"' -and
+    $wf -match 'head_repository\.full_name')
   Check 'plan.yml invokes scripts/check-gitleaks-pin.ps1 on schedule or workflow_dispatch' ($wf -match "scripts/check-gitleaks-pin\.ps1 -PinnedVersion 8\.30\.1")
 
   # 7. scripts/check-gitleaks-pin.ps1 against newer upstream, adopted 8.30.1, and unavailable upstream.
@@ -208,6 +276,8 @@ try {
 
   $outUnavail = & $pwsh -NoProfile -File $pinScript -PinnedVersion '8.30.1' -ReleaseUrl 'http://127.0.0.1:1/unreachable' -TimeoutSeconds 2 2>&1 | Out-String; $codeUnavail = $LASTEXITCODE
   Check 'check-gitleaks-pin logs warning and exits 0 when upstream is unavailable' ($codeUnavail -eq 0 -and $outUnavail -match 'warning:' -and $outUnavail -match '8\.30\.1')
+  $pinSrc = [IO.File]::ReadAllText($pinScript)
+  Check 'check-gitleaks-pin restricts GH_TOKEN authorization header to https://api.github.com' ($pinSrc -match "uri\.Scheme -ieq 'https' -and \`$uri\.Host -ieq 'api\.github\.com'")
 } finally {
   foreach ($name in $changed) { if ($null -eq $saved[$name]) { Remove-Item -LiteralPath "Env:$name" -ErrorAction Ignore } else { Set-Item -LiteralPath "Env:$name" -Value $saved[$name] } }
   Remove-Item -LiteralPath $work -Recurse -Force
