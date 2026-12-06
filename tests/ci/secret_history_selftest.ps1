@@ -182,6 +182,14 @@ try {
   $badSchemaOut = & $pwsh -NoProfile -File (Join-Path $cleanRepo 'scripts/leak-scan.ps1') -All -RecordPath $badSchemaRec 2>&1 | Out-String; $codeBadSchema = $LASTEXITCODE
   Check 'valid JSON with malformed entry schema exits 1 and preserves file byte-for-byte' ($codeBadSchema -eq 1 -and $badSchemaOut -match 'malformed or duplicate' -and [IO.File]::ReadAllText($badSchemaRec) -eq $badSchemaJson)
 
+  $noFpRec = Join-Path $work 'missing-fp-findings.json'
+  $noFpJson = (@{ schema_version = 1; findings = @(
+    @{ id = ('d' * 64); category = 'secret'; commit = $introduced; place = 'a.txt:1'; rule = 'secret (github-pat)'; occurrences = 1; resolution = 'open' }
+  ) } | ConvertTo-Json -Depth 6)
+  [IO.File]::WriteAllText($noFpRec, $noFpJson, [Text.UTF8Encoding]::new($false))
+  $noFpOut = & $pwsh -NoProfile -File (Join-Path $cleanRepo 'scripts/leak-scan.ps1') -All -RecordPath $noFpRec 2>&1 | Out-String; $codeNoFp = $LASTEXITCODE
+  Check 'valid JSON omitting only the fingerprint key exits 1 and preserves file byte-for-byte' ($codeNoFp -eq 1 -and $noFpOut -match 'malformed or duplicate' -and [IO.File]::ReadAllText($noFpRec) -eq $noFpJson)
+
   # Carried-forward unseen finding whose place/fingerprint becomes sensitive under current deny list is redacted on merge.
   $carryRec = Join-Path $work 'carry-redact.json'
   $carrySeed = [ordered]@{

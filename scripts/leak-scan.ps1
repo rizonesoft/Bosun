@@ -50,6 +50,21 @@ function Invoke-Git([string[]]$arguments) {
   if ($LASTEXITCODE) { Stop-Scan "git $($arguments[0]) failed, so the outgoing commits could not be read" }
   @($out | ForEach-Object { "$_" })
 }
+# Git's raw bytes, never its display: a path, ref name or file content reaches the checks exactly as it will be
+# published, with no quoting of names and no "binary" verdict standing in for the content.
+function Get-GitBytes([string[]]$arguments) {
+  $start = [Diagnostics.ProcessStartInfo]::new('git')
+  foreach ($a in @('-C', $repoRoot) + $arguments) { $start.ArgumentList.Add($a) }
+  $start.RedirectStandardOutput = $true; $start.RedirectStandardError = $true; $start.UseShellExecute = $false
+  $process = [Diagnostics.Process]::Start($start)
+  $buffer = [IO.MemoryStream]::new()
+  $errors = $process.StandardError.ReadToEndAsync()
+  $process.StandardOutput.BaseStream.CopyTo($buffer)
+  $process.WaitForExit(); $null = $errors.Result
+  if ($process.ExitCode) { Stop-Scan "git $($arguments[0]) failed, so the outgoing commits could not be read" }
+  # A byte array goes back whole: the pipeline would turn an empty one (a zero-byte file, an empty commit) into nothing.
+  ,$buffer.ToArray()
+}
 
 function Read-FindingsRecord([string]$path) {
   $map = @{}
@@ -73,6 +88,7 @@ function Read-FindingsRecord([string]$path) {
         $entry['commit'] -isnot [string] -or
         $entry['place'] -isnot [string] -or
         $entry['rule'] -isnot [string] -or
+        -not $entry.Contains('fingerprint') -or
         ($null -ne $entry['fingerprint'] -and $entry['fingerprint'] -isnot [string]) -or
         $entry['resolution'] -notin @('open', 'resolved') -or
         (($entry['occurrences'] -isnot [int] -and $entry['occurrences'] -isnot [long]) -or [int]$entry['occurrences'] -lt 1)) {
@@ -137,10 +153,31 @@ if ($history) {
   if ($All) {
     # Every ref as a push of it would be read (D00 T05 §6): its name is published text, and an object it names that is
     # not a commit (an annotated tag, or a file or tree a lightweight tag points at) goes through the tag pass.
-    foreach ($line in Invoke-Git @('for-each-ref', '--format=%(objecttype) %(objectname) %(refname)')) {
-      $kind, $sha, $name = $line -split ' ', 3
-      $refNames.Add([pscustomobject]@{ Name = $name; Sha = $sha })
-      if ($kind -ne 'commit') { $tags.Add([pscustomobject]@{ Name = ($name -replace '^refs/(tags|heads)/', ''); Object = $sha }) }
+    # Read as NUL-terminated raw bytes so non-UTF-8 ref names preserve their exact byte identity for deny checks and IDs.
+    $refBytes = Get-GitBytes @('for-each-ref', '--format=%(objecttype) %(objectname) %(refname)%00')
+    $pos = 0
+    while ($pos -lt $refBytes.Length) {
+      $nul = [Array]::IndexOf($refBytes, [byte]0, $pos)
+      if ($nul -lt 0) { $nul = $refBytes.Length }
+      if ($nul -gt $pos) {
+        $rec = [byte[]]$refBytes[$pos..($nul - 1)]
+        # Strip any leading LF git emits between NUL-terminated format records.
+        $recStart = 0
+        while ($recStart -lt $rec.Length -and $rec[$recStart] -eq 10) { $recStart++ }
+        if ($recStart -lt $rec.Length) {
+          $sp1 = [Array]::IndexOf($rec, [byte]32, $recStart)
+          $sp2 = if ($sp1 -ge 0) { [Array]::IndexOf($rec, [byte]32, $sp1 + 1) } else { -1 }
+          if ($sp1 -gt $recStart -and $sp2 -gt $sp1 -and ($sp2 + 1) -lt $rec.Length) {
+            $kind = [Text.Encoding]::ASCII.GetString($rec, $recStart, $sp1 - $recStart)
+            $sha = [Text.Encoding]::ASCII.GetString($rec, $sp1 + 1, $sp2 - $sp1 - 1)
+            $rawName = [byte[]]$rec[($sp2 + 1)..($rec.Length - 1)]
+            $name = [Text.Encoding]::UTF8.GetString($rawName)
+            $refNames.Add([pscustomobject]@{ Name = $name; RawNameBytes = $rawName; Sha = $sha })
+            if ($kind -ne 'commit') { $tags.Add([pscustomobject]@{ Name = ($name -replace '^refs/(tags|heads)/', ''); Object = $sha }) }
+          }
+        }
+      }
+      $pos = $nul + 1
     }
   }
 }
@@ -242,21 +279,6 @@ function Test-Deny([string]$value) {
 }
 
 
-# Git's raw bytes, never its display: a path or file content reaches the checks exactly as it will be published,
-# with no quoting of names and no "binary" verdict standing in for the content.
-function Get-GitBytes([string[]]$arguments) {
-  $start = [Diagnostics.ProcessStartInfo]::new('git')
-  foreach ($a in @('-C', $repoRoot) + $arguments) { $start.ArgumentList.Add($a) }
-  $start.RedirectStandardOutput = $true; $start.RedirectStandardError = $true; $start.UseShellExecute = $false
-  $process = [Diagnostics.Process]::Start($start)
-  $buffer = [IO.MemoryStream]::new()
-  $errors = $process.StandardError.ReadToEndAsync()
-  $process.StandardOutput.BaseStream.CopyTo($buffer)
-  $process.WaitForExit(); $null = $errors.Result
-  if ($process.ExitCode) { Stop-Scan "git $($arguments[0]) failed, so the outgoing commits could not be read" }
-  # A byte array goes back whole: the pipeline would turn an empty one (a zero-byte file, an empty commit) into nothing.
-  ,$buffer.ToArray()
-}
 # Text as it is stored: UTF-8 (the default), or UTF-16 when it carries a byte-order mark or NUL bytes, as a report
 # saved by Windows PowerShell 5.1 does.
 function ConvertFrom-Blob([byte[]]$bytes) {
@@ -529,7 +551,7 @@ if ($deny.Count) {
   # One check of every ref name, by its bytes: git's own when it gave them on standard input, else -Updates in UTF-8.
   if (-not $stdinBytes -and $Updates) { $stdinBytes = [Text.UTF8Encoding]::new($false).GetBytes(($Updates -join "`n")) }
   # A history scan has no ref lines: each ref it read (-All) is checked by its name as git lists it.
-  if ($history) { foreach ($ref in $refNames) { if (Test-Deny $ref.Name) { Add-Finding $ref.Sha $null 'the name of the ref pushing this tip' 'deny-list entry (in its name)' '' 'deny' ([Convert]::ToHexString([Text.Encoding]::UTF8.GetBytes($ref.Name))) } } }
+  if ($history) { foreach ($ref in $refNames) { $rawRef = if ($ref.PSObject.Properties['RawNameBytes'] -and $ref.RawNameBytes) { $ref.RawNameBytes } else { [Text.Encoding]::UTF8.GetBytes($ref.Name) }; if (Test-DenyBytes $rawRef) { Add-Finding $ref.Sha $null 'the name of the ref pushing this tip' 'deny-list entry (in its name)' '' 'deny' ([Convert]::ToHexString($rawRef)) } } }
   if ($stdinBytes) {
     foreach ($line in (Split-Bytes $stdinBytes 10)) {
       $fields = Split-Bytes $line 32
@@ -658,8 +680,8 @@ if ($RecordPath) {
     Remove-Item -LiteralPath $tmpPath -Force -ErrorAction Ignore
     Stop-Scan "the findings record ($RecordPath) could not be written: $($_.Exception.Message)"
   } finally {
+    # Release only the handle and keep the lock pathname stable so POSIX/Linux waiters never lock two distinct inodes.
     if ($null -ne $lockStream) { $lockStream.Dispose() }
-    Remove-Item -LiteralPath $lockPath -Force -ErrorAction Ignore
   }
 }
 if ($failed.Count) {
