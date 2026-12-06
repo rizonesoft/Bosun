@@ -1,8 +1,7 @@
-﻿# The CI secrets job's self-test (D00 T05 §6): the history scan it runs, `pwsh scripts/leak-scan.ps1 -All`, must find
-# a secret that is only in the history. A scratch repository holds a token built at run time in one commit, removed
-# again in the next, and in a merge resolution only; the same command, run there, must exit 1 naming each introducing
-# commit and its file, with the token nowhere in its output. A scan that fails for another reason (exit 1 with no
-# finding, or any other exit) fails this test. The token never reaches a commit of this repository.
+﻿# The CI secrets job's self-test (D00 T05 §6, D00 T07 §10): the history scan it runs,
+# `pwsh scripts/leak-scan.ps1 -All -RecordPath <path>`, must find a secret that is only in history, write durable
+# redacted deduplicated JSON records with category-aware resolution rules, refuse corrupt/unwritable records cleanly,
+# and verify plan.yml's schedule, artifact wiring, SHA-256 pin, and scripts/check-gitleaks-pin.ps1.
 #
 #   pwsh tests/ci/secret_history_selftest.ps1      (the secrets job in .github/workflows/plan.yml runs it)
 $ErrorActionPreference = 'Stop'
@@ -13,42 +12,198 @@ $failed = 0
 function Check([string]$name, [bool]$ok, [string]$detail = '') {
   if ($ok) { "ok   $name" } else { "FAIL $name $detail"; $script:failed++ }
 }
+$pwsh = (Get-Process -Id $PID).Path
 $changed = 'GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM'
 $saved = @{}; foreach ($name in $changed) { $saved[$name] = [Environment]::GetEnvironmentVariable($name) }
 foreach ($name in $changed[0..2]) { Remove-Item -LiteralPath "Env:$name" -ErrorAction Ignore }
 $env:GIT_CONFIG_GLOBAL = Join-Path $work 'gitconfig'; $env:GIT_CONFIG_NOSYSTEM = '1'
 $letters = [char[]]'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
-# Built at run time, so no token-shaped literal is ever committed.
+# Built at run time, so no token-shaped literal or deny marker is ever committed.
 $token = 'gh' + 'p_' + (-join (1..36 | ForEach-Object { $letters | Get-Random }))
+$denyWord = 'bosun_priv_' + (-join (1..12 | ForEach-Object { $letters | Get-Random }))
 try {
   git config --global user.name 'Self Test'; git config --global user.email 'self-test@example.invalid'; git config --global init.defaultBranch main
   $repo = Join-Path $work 'history'
   git init -q $repo
   New-Item -ItemType Directory -Path (Join-Path $repo 'scripts') | Out-Null
   Copy-Item -LiteralPath (Join-Path $repoRoot 'scripts/leak-scan.ps1') -Destination (Join-Path $repo 'scripts/leak-scan.ps1')
-  function Save([string]$file, [string]$text) { [IO.File]::WriteAllText((Join-Path $repo $file), $text, [Text.UTF8Encoding]::new($false)) }
-  Save 'notes.txt' "notes`n"; git -C $repo add -A; git -C $repo commit -q -m base
-  Save 'config.txt' "token = $token`n"; git -C $repo add -A; git -C $repo commit -q -m 'add config'
+  function Save([string]$targetRepo, [string]$file, [string]$text) {
+    $dest = Join-Path $targetRepo $file
+    $parent = Split-Path -Parent $dest
+    if ($parent -and -not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
+    [IO.File]::WriteAllText($dest, $text, [Text.UTF8Encoding]::new($false))
+  }
+  Save $repo 'notes.txt' "notes`n"; git -C $repo add -A; git -C $repo commit -q -m base
+  Save $repo 'config.txt' "token = $token`n"; git -C $repo add -A; git -C $repo commit -q -m 'add config'
   $introduced = "$(git -C $repo rev-parse HEAD)"
   git -C $repo rm -q config.txt; git -C $repo commit -q -m 'remove config'
-  git -C $repo checkout -q -b side; Save 'side.txt' "side`n"; git -C $repo add -A; git -C $repo commit -q -m side
-  git -C $repo checkout -q main; Save 'main.txt' "main`n"; git -C $repo add -A; git -C $repo commit -q -m main
+  git -C $repo checkout -q -b side; Save $repo 'side.txt' "side`n"; git -C $repo add -A; git -C $repo commit -q -m side
+  git -C $repo checkout -q main; Save $repo 'main.txt' "main`n"; git -C $repo add -A; git -C $repo commit -q -m main
   git -C $repo merge -q --no-commit --no-ff side 2>$null
   if ($LASTEXITCODE) { throw 'the fixture merge could not start, so the merge-resolution case would not be a merge' }
-  Save 'resolved.txt' "token = $token`n"; git -C $repo add -A; git -C $repo commit -q -m 'merge side'
+  Save $repo 'resolved.txt' "token = $token`n"; git -C $repo add -A; git -C $repo commit -q -m 'merge side'
   $merged = "$(git -C $repo rev-parse HEAD)"
   Check 'the resolution commit is a merge, with two parents' (@((git -C $repo rev-list --parents -n 1 $merged) -split ' ').Count -eq 3)
   git -C $repo rm -q resolved.txt; git -C $repo commit -q -m 'tidy'
   Check 'the scratch history holds the token behind its tip only' (-not (Test-Path -LiteralPath (Join-Path $repo 'config.txt')) -and -not (Test-Path -LiteralPath (Join-Path $repo 'resolved.txt')))
 
-  $said = & (Get-Process -Id $PID).Path -NoProfile -File (Join-Path $repo 'scripts/leak-scan.ps1') -All 2>&1 | Out-String; $code = $LASTEXITCODE
-  # The output is checked for the token before it is shown, so a redaction that fails never puts the token in the log.
+  # 1. History scan with -RecordPath: refused scan exiting 1 still writes valid redacted JSON holding both findings.
+  $dir1 = Join-Path $work 'artifact-run-1'
+  New-Item -ItemType Directory -Force -Path $dir1 | Out-Null
+  $rec1 = Join-Path $dir1 'secret-findings.json'
+  $said = & $pwsh -NoProfile -File (Join-Path $repo 'scripts/leak-scan.ps1') -All -RecordPath $rec1 2>&1 | Out-String; $code = $LASTEXITCODE
   $leaked = $said.Contains($token) -or $said.Contains($token.Substring(4, 12))
   if ($leaked) { "the scan's output is withheld: it holds the synthetic token" } else { "--- the scan's own output, as CI shows it ---"; $said.TrimEnd() }
   Check 'the history scan exits 1' ($code -eq 1) "(exit $code)"
   Check 'it names the commit that added the token, and its file' (-not $leaked -and $said -match "$($introduced.Substring(0, 12)): config\.txt:1: secret \(github-pat\)")
   Check 'it names the merge whose resolution added the token, and its file' ($said -match "$($merged.Substring(0, 12)): resolved\.txt:1: secret \(github-pat\)")
   Check 'and nothing of the token is in its output' (-not $leaked)
+  $rawRec1 = if (Test-Path -LiteralPath $rec1) { [IO.File]::ReadAllText($rec1) } else { '' }
+  $rec1Leaked = $rawRec1.Contains($token) -or $rawRec1.Contains($token.Substring(4, 12))
+  $doc1 = try { $rawRec1 | ConvertFrom-Json -ErrorAction Stop } catch { $null }
+  Check 'refused scan exiting 1 writes valid redacted JSON artifact holding both planted findings' ($null -ne $doc1 -and $doc1.schema_version -eq 1 -and @($doc1.findings).Count -eq 2 -and -not $rec1Leaked)
+  Check 'both initial findings are open with occurrences = 1 and 64-char SHA-256 ids' ($null -ne $doc1 -and @($doc1.findings | Where-Object { $_.resolution -eq 'open' -and $_.occurrences -eq 1 -and $_.id -match '^[0-9a-f]{64}$' }).Count -eq 2)
+
+  # 2. Fresh-directory carry-over + dedup + partial -Range / failed scan preservation + tip-removed stays open.
+  $dir2 = Join-Path $work 'artifact-run-2'
+  New-Item -ItemType Directory -Force -Path $dir2 | Out-Null
+  $rec2 = Join-Path $dir2 'secret-findings.json'
+  Copy-Item -LiteralPath $rec1 -Destination $rec2
+  $null = & $pwsh -NoProfile -File (Join-Path $repo 'scripts/leak-scan.ps1') -Range "$introduced^..$introduced" -RecordPath $rec2 2>&1; $codeRange = $LASTEXITCODE
+  $doc2 = [IO.File]::ReadAllText($rec2) | ConvertFrom-Json
+  $fIntro = @($doc2.findings | Where-Object { $_.commit -eq $introduced })
+  $fMerge = @($doc2.findings | Where-Object { $_.commit -eq $merged })
+  Check 'partial -Range scan carried into a fresh directory deduplicates to 2 findings, increments scanned one to 2, and leaves unseen one open' (
+    $codeRange -eq 1 -and @($doc2.findings).Count -eq 2 -and
+    $fIntro.Count -eq 1 -and $fIntro[0].occurrences -eq 2 -and $fIntro[0].resolution -eq 'open' -and
+    $fMerge.Count -eq 1 -and $fMerge[0].occurrences -eq 1 -and $fMerge[0].resolution -eq 'open')
+
+  $beforeFail = [IO.File]::ReadAllText($rec2)
+  $null = & $pwsh -NoProfile -File (Join-Path $repo 'scripts/leak-scan.ps1') -Range 'nonexistent-ref-0000' -RecordPath $rec2 2>&1; $codeBad = $LASTEXITCODE
+  Check 'failed scan exits 1 and preserves prior JSON record byte-for-byte' ($codeBad -eq 1 -and [IO.File]::ReadAllText($rec2) -eq $beforeFail)
+
+  # Tip-removed-but-in-history stays open on -All rescan.
+  $null = & $pwsh -NoProfile -File (Join-Path $repo 'scripts/leak-scan.ps1') -All -RecordPath $rec2 2>&1; $codeAllAgain = $LASTEXITCODE
+  $doc2All = [IO.File]::ReadAllText($rec2) | ConvertFrom-Json
+  Check 'tip-removed-but-in-history findings stay open on -All rescan' (
+    $codeAllAgain -eq 1 -and @($doc2All.findings).Count -eq 2 -and
+    @($doc2All.findings | Where-Object { $_.resolution -eq 'open' }).Count -eq 2)
+
+  # 3. Clean -All marks secret findings resolved while preserving deny findings when no deny list ran, then rediscovery reopens.
+  $cleanRepo = Join-Path $work 'clean-repo'
+  git init -q $cleanRepo
+  New-Item -ItemType Directory -Path (Join-Path $cleanRepo 'scripts') | Out-Null
+  Copy-Item -LiteralPath (Join-Path $repoRoot 'scripts/leak-scan.ps1') -Destination (Join-Path $cleanRepo 'scripts/leak-scan.ps1')
+  Save $cleanRepo 'readme.txt' "clean`n"; git -C $cleanRepo add -A; git -C $cleanRepo commit -q -m clean
+  $mixedRec = Join-Path $work 'mixed-findings.json'
+  $seeded = [ordered]@{
+    schema_version = 1
+    updated_at = '2026-12-06T00:00:00Z'
+    findings = @($doc1.findings) + @([ordered]@{
+      id = 'a' * 64
+      category = 'deny'
+      commit = $introduced
+      place = 'a path'
+      rule = 'deny-list entry (in a file name)'
+      fingerprint = $null
+      occurrences = 1
+      resolution = 'open'
+    })
+  }
+  [IO.File]::WriteAllText($mixedRec, ($seeded | ConvertTo-Json -Depth 6) + "`n", [Text.UTF8Encoding]::new($false))
+  $null = & $pwsh -NoProfile -File (Join-Path $cleanRepo 'scripts/leak-scan.ps1') -All -RecordPath $mixedRec 2>&1; $codeClean = $LASTEXITCODE
+  $docClean = [IO.File]::ReadAllText($mixedRec) | ConvertFrom-Json
+  $secResolved = @($docClean.findings | Where-Object { $_.category -eq 'secret' -and $_.resolution -eq 'resolved' }).Count
+  $denyStillOpen = @($docClean.findings | Where-Object { $_.category -eq 'deny' -and $_.resolution -eq 'open' }).Count
+  Check 'clean -All without deny list marks prior secret findings resolved and preserves prior deny findings open' ($codeClean -eq 0 -and $secResolved -eq 2 -and $denyStillOpen -eq 1)
+
+  # With a deny list present, clean -All resolves the deny finding too.
+  Save $cleanRepo '.private/deny-list.txt' "# empty deny list`n"
+  $null = & $pwsh -NoProfile -File (Join-Path $cleanRepo 'scripts/leak-scan.ps1') -All -RecordPath $mixedRec 2>&1; $codeCleanDeny = $LASTEXITCODE
+  $docCleanDeny = [IO.File]::ReadAllText($mixedRec) | ConvertFrom-Json
+  Check 'clean -All with deny list present marks prior deny finding resolved' ($codeCleanDeny -eq 0 -and @($docCleanDeny.findings | Where-Object { $_.category -eq 'deny' -and $_.resolution -eq 'resolved' }).Count -eq 1)
+
+  # Rediscovery reopens resolved secret findings back to open.
+  $null = & $pwsh -NoProfile -File (Join-Path $repo 'scripts/leak-scan.ps1') -All -RecordPath $mixedRec 2>&1; $codeReopen = $LASTEXITCODE
+  $docReopen = [IO.File]::ReadAllText($mixedRec) | ConvertFrom-Json
+  Check 'rediscovery of resolved secret findings reopens them to open with incremented occurrences' (
+    $codeReopen -eq 1 -and @($docReopen.findings | Where-Object { $_.category -eq 'secret' -and $_.resolution -eq 'open' -and $_.occurrences -eq 2 }).Count -eq 2)
+
+  # 4. Secret-bearing filename + two distinct deny-listed paths in one commit+rule: distinct stable IDs, zero leaked bytes.
+  $sensRepo = Join-Path $work 'sensitive-paths'
+  git init -q $sensRepo
+  New-Item -ItemType Directory -Path (Join-Path $sensRepo 'scripts') | Out-Null
+  Copy-Item -LiteralPath (Join-Path $repoRoot 'scripts/leak-scan.ps1') -Destination (Join-Path $sensRepo 'scripts/leak-scan.ps1')
+  Save $sensRepo '.private/deny-list.txt' "$denyWord`n"
+  Save $sensRepo "key-$token.txt" "token = $token`n"; git -C $sensRepo add "key-$token.txt"; git -C $sensRepo commit -q -m 'secret path'
+  $secretPathCommit = "$(git -C $sensRepo rev-parse HEAD)"
+  Save $sensRepo "$denyWord-alpha.txt" "clean alpha`n"
+  Save $sensRepo "$denyWord-beta.txt" "clean beta`n"
+  git -C $sensRepo add "$denyWord-alpha.txt" "$denyWord-beta.txt"; git -C $sensRepo commit -q -m 'two deny paths'
+  $denyPathsCommit = "$(git -C $sensRepo rev-parse HEAD)"
+
+  $sensRec = Join-Path $work 'sensitive-findings.json'
+  $sensOut1 = & $pwsh -NoProfile -File (Join-Path $sensRepo 'scripts/leak-scan.ps1') -All -RecordPath $sensRec 2>&1 | Out-String; $codeSens1 = $LASTEXITCODE
+  $sensJson1 = [IO.File]::ReadAllText($sensRec)
+  $sensOut2 = & $pwsh -NoProfile -File (Join-Path $sensRepo 'scripts/leak-scan.ps1') -All -RecordPath $sensRec 2>&1 | Out-String; $codeSens2 = $LASTEXITCODE
+  $sensJson2 = [IO.File]::ReadAllText($sensRec)
+  $allText = $sensOut1 + $sensOut2 + $sensJson1 + $sensJson2
+  $sensLeaked = $allText.Contains($token) -or $allText.Contains($token.Substring(4, 12)) -or $allText.Contains($denyWord)
+  $docSens = $sensJson2 | ConvertFrom-Json
+  $secPathFinding = @($docSens.findings | Where-Object { $_.commit -eq $secretPathCommit -and $_.rule -eq 'secret (github-pat)' })
+  $denyPathFindings = @($docSens.findings | Where-Object { $_.commit -eq $denyPathsCommit -and $_.category -eq 'deny' })
+  Check 'secret-bearing filename and two deny-listed paths leak zero secret/deny bytes across stdout, stderr and JSON' ($codeSens1 -eq 1 -and $codeSens2 -eq 1 -and -not $sensLeaked)
+  Check 'secret-bearing filename finding redacts place to a path and fingerprint to null' ($secPathFinding.Count -eq 1 -and $secPathFinding[0].place -eq 'a path' -and $null -eq $secPathFinding[0].fingerprint -and $secPathFinding[0].occurrences -eq 2)
+  Check 'two distinct deny-listed paths in one commit+rule produce two distinct stable IDs with redacted place' (
+    $denyPathFindings.Count -eq 2 -and $denyPathFindings[0].id -ne $denyPathFindings[1].id -and
+    @($denyPathFindings | Where-Object { $_.place -eq 'a path' -and $_.occurrences -eq 2 }).Count -eq 2)
+
+  # 5. Corrupt-read and unwritable-write failures exit 1 leaving prior record intact and no .tmp files behind.
+  $corruptRec = Join-Path $work 'corrupt-findings.json'
+  [IO.File]::WriteAllText($corruptRec, '{ not valid json', [Text.UTF8Encoding]::new($false))
+  $corruptOut = & $pwsh -NoProfile -File (Join-Path $cleanRepo 'scripts/leak-scan.ps1') -All -RecordPath $corruptRec 2>&1 | Out-String; $codeCorrupt = $LASTEXITCODE
+  Check 'corrupt existing -RecordPath exits 1 with diagnostic and leaves file untouched' ($codeCorrupt -eq 1 -and $corruptOut -match 'could not be read|invalid|malformed' -and [IO.File]::ReadAllText($corruptRec) -eq '{ not valid json')
+
+  $dirTarget = Join-Path $work 'record-is-dir'
+  New-Item -ItemType Directory -Force -Path $dirTarget | Out-Null
+  $dirOut = & $pwsh -NoProfile -File (Join-Path $cleanRepo 'scripts/leak-scan.ps1') -All -RecordPath $dirTarget 2>&1 | Out-String; $codeDir = $LASTEXITCODE
+  Check 'directory as -RecordPath exits 1 with diagnostic' ($codeDir -eq 1 -and $dirOut -match 'directory')
+
+  $fileAsParent = Join-Path $work 'not-a-dir'
+  [IO.File]::WriteAllText($fileAsParent, 'blocker', [Text.UTF8Encoding]::new($false))
+  $unwritablePath = Join-Path $fileAsParent 'findings.json'
+  $writeOut = & $pwsh -NoProfile -File (Join-Path $cleanRepo 'scripts/leak-scan.ps1') -All -RecordPath $unwritablePath 2>&1 | Out-String; $codeWrite = $LASTEXITCODE
+  $leftoverTmp = @(Get-ChildItem -LiteralPath $work -Filter '*.tmp' -ErrorAction Ignore)
+  Check 'unwritable -RecordPath exits 1 with diagnostic and leaves no .tmp files behind' ($codeWrite -eq 1 -and $writeOut -match 'could not be written' -and $leftoverTmp.Count -eq 0)
+
+  # 6. plan.yml wiring: schedule, SHA-256 pin, matching -RecordPath + upload-artifact path, if: always(), PR artifact separation.
+  $wf = [IO.File]::ReadAllText((Join-Path $repoRoot '.github/workflows/plan.yml'))
+  Check 'plan.yml defines a weekly schedule cron trigger' ($wf -match "(?m)^\s+schedule:\s*\r?\n(?:\s+#.*\r?\n)*\s+-\s+cron:\s*'0 4 \* \* 1'")
+  Check 'plan.yml installs gitleaks 8.30.1 with strict SHA-256 verification' ($wf -match 'v8\.30\.1/gitleaks_8\.30\.1_linux_x64\.tar\.gz' -and $wf -match 'sha256sum --check --strict')
+  Check 'plan.yml passes matching -RecordPath and upload-artifact path with if: always() and separate PR artifact name' (
+    $wf -match 'leak-scan\.ps1 -All -RecordPath "\$RUNNER_TEMP/secret-findings\.json"' -and
+    $wf -match 'if: always\(\)' -and
+    $wf -match 'actions/upload-artifact@v4' -and
+    $wf -match 'secret-history-findings-pr' -and
+    $wf -match 'secret-history-findings' -and
+    $wf -match 'path:\s*\$\{\{\s*runner\.temp\s*\}\}/secret-findings\.json')
+  Check 'plan.yml restores prior findings only on non-PR main runs' ($wf -match "github\.event_name != 'pull_request' && github\.ref == 'refs/heads/main'")
+  Check 'plan.yml invokes scripts/check-gitleaks-pin.ps1 on schedule or workflow_dispatch' ($wf -match "scripts/check-gitleaks-pin\.ps1 -PinnedVersion 8\.30\.1")
+
+  # 7. scripts/check-gitleaks-pin.ps1 against newer upstream, adopted 8.30.1, and unavailable upstream.
+  $pinScript = Join-Path $repoRoot 'scripts/check-gitleaks-pin.ps1'
+  $newerJson = Join-Path $work 'release-newer.json'
+  [IO.File]::WriteAllText($newerJson, '{"tag_name":"v8.31.0"}', [Text.UTF8Encoding]::new($false))
+  $outNewer = & $pwsh -NoProfile -File $pinScript -PinnedVersion '8.30.1' -ReleaseUrl ([uri]$newerJson).AbsoluteUri 2>&1 | Out-String; $codeNewer = $LASTEXITCODE
+  Check 'check-gitleaks-pin logs advisory notice naming pinned and newer version' ($codeNewer -eq 0 -and $outNewer -match 'notice:' -and $outNewer -match '8\.31\.0' -and $outNewer -match '8\.30\.1')
+
+  $sameJson = Join-Path $work 'release-same.json'
+  [IO.File]::WriteAllText($sameJson, '{"tag_name":"v8.30.1"}', [Text.UTF8Encoding]::new($false))
+  $outSame = & $pwsh -NoProfile -File $pinScript -PinnedVersion '8.30.1' -ReleaseUrl ([uri]$sameJson).AbsoluteUri 2>&1 | Out-String; $codeSame = $LASTEXITCODE
+  Check 'check-gitleaks-pin reports up-to-date for adopted 8.30.1 with no upgrade notice' ($codeSame -eq 0 -and $outSame -match 'up-to-date' -and $outSame -notmatch 'notice: newer')
+
+  $outUnavail = & $pwsh -NoProfile -File $pinScript -PinnedVersion '8.30.1' -ReleaseUrl 'http://127.0.0.1:1/unreachable' -TimeoutSeconds 2 2>&1 | Out-String; $codeUnavail = $LASTEXITCODE
+  Check 'check-gitleaks-pin logs warning and exits 0 when upstream is unavailable' ($codeUnavail -eq 0 -and $outUnavail -match 'warning:' -and $outUnavail -match '8\.30\.1')
 } finally {
   foreach ($name in $changed) { if ($null -eq $saved[$name]) { Remove-Item -LiteralPath "Env:$name" -ErrorAction Ignore } else { Set-Item -LiteralPath "Env:$name" -Value $saved[$name] } }
   Remove-Item -LiteralPath $work -Recurse -Force

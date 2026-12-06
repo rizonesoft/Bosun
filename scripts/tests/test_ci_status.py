@@ -279,6 +279,29 @@ class Skips(Base):
         for key in ("paths:", "paths-ignore:"):
             self.assertNotIn(key, trigger)
 
+    def test_the_repository_s_plan_workflow_runs_plan_checks_before_node_and_icons(self):
+        # Plan validation and generated-plan checks run straight after Python setup so a stale plan fails before
+        # Node setup or icon package installation (D00 T07 §10).
+        text = (ROOT / ".github" / "workflows" / "plan.yml").read_text(encoding="utf-8")
+        plan_job = text.split("\n  plan-gates:\n", 1)[1].split("\n  secrets:\n", 1)[0]
+        setup_python = plan_job.find("actions/setup-python@")
+        validate = plan_job.find("python scripts/todo-graph.py validate")
+        plan_check = plan_job.find("python scripts/todo-graph.py plan --check")
+        setup_node = plan_job.find("actions/setup-node@")
+        icon_pkgs = plan_job.find("Icon generator packages")
+        for label, pos in (
+            ("setup-python", setup_python),
+            ("validate", validate),
+            ("plan --check", plan_check),
+            ("setup-node", setup_node),
+            ("Icon generator packages", icon_pkgs),
+        ):
+            self.assertGreaterEqual(pos, 0, f"missing {label} in plan-gates job")
+        self.assertLess(setup_python, validate)
+        self.assertLess(validate, plan_check)
+        self.assertLess(plan_check, setup_node)
+        self.assertLess(plan_check, icon_pkgs)
+
     def test_use_proven_recognises_an_exact_revert(self):
         gh, git = self.exact_revert()
         self.assertEqual(self.go(["--sha", "HEAD", "--use-proven"], gh, git)[0], 0)

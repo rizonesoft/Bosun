@@ -1,12 +1,17 @@
 name: plan
 
 # The TODO graph is the execution plan: a malformed graph or a stale generated plan fails CI like any other defect.
-# It runs on every change, with no path list: the Python suite here reads the reviewer pin, the skill mirrors, the
-# prompt templates, the sources and the design files, and a list of those fell behind once (D00 T01 §7).
+# It runs on every change and on schedule, with no path list: the Python suite here reads the reviewer pin, the skill
+# mirrors, the prompt templates, the sources and the design files, and a list of those fell behind once (D00 T01 §7).
+# By the owner's trunk-based choice, this workflow stops no direct push to main: no required status check gates main.
+# Required checks on main: none
 on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    # Weekly full-history rescan and gitleaks pin advisory check (Monday 04:00 UTC).
+    - cron: '0 4 * * 1'
   workflow_dispatch:
 
 permissions:
@@ -29,27 +34,31 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.14'
+      - name: Validate the TODO tree
+        run: python scripts/todo-graph.py validate
+      - name: Check the generated plan is current
+        run: python scripts/todo-graph.py plan --check
       - uses: actions/setup-node@v7
         with:
           node-version: lts/*
       - name: Icon generator packages
         run: python -m pip install --disable-pip-version-check -r scripts/requirements-icons.txt
-      - name: Validate the TODO tree
-        run: python scripts/todo-graph.py validate
-      - name: Check the generated plan is current
-        run: python scripts/todo-graph.py plan --check
       - name: Tooling tests
         run: python scripts/run-tests.py
       - name: Agent tiers
         run: node scripts/verify-agent-tiers.mjs
 
-  # The whole public history scanned for secrets on every push to main and every pull request, with the guard's own
-  # scanner (D00 T05 §6): this workflow has no path list, so a push of only docs or plan files is scanned too. CI never
-  # sees the private overlay, so the deny-list pass is skipped and said to be; the pre-push guard runs it locally.
+  # The whole public history scanned for secrets on every push to main, every pull request and weekly on schedule, with
+  # the guard's own scanner (D00 T05 §6, D00 T07 §10): this workflow has no path list, so a push of only docs or plan
+  # files is scanned too. CI never sees the private overlay, so the deny-list pass is skipped and said to be; the
+  # pre-push guard runs it locally.
   secrets:
     name: Secret scan of the full history
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v7
         with:
@@ -66,7 +75,33 @@ jobs:
           echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $dir/gitleaks.tar.gz" | sha256sum --check --strict
           tar -xzf "$dir/gitleaks.tar.gz" -C "$dir" gitleaks
           echo "$dir" >> "$GITHUB_PATH"
+      - name: Check pinned gitleaks release against upstream
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        run: pwsh scripts/check-gitleaks-pin.ps1 -PinnedVersion 8.30.1
+      - name: Restore previous findings record from main
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          out="$RUNNER_TEMP/secret-findings.json"
+          id="$(gh api "repos/${{ github.repository }}/actions/artifacts?name=secret-history-findings&per_page=10" --jq '[.artifacts[] | select(.expired == false and .workflow_run.head_branch == "main")][0].id // empty')"
+          if [ -n "$id" ]; then
+            zip="$RUNNER_TEMP/prev-findings.zip"
+            gh api "repos/${{ github.repository }}/actions/artifacts/$id/zip" > "$zip"
+            unzip -oq "$zip" -d "$RUNNER_TEMP/prev-findings"
+            if [ -f "$RUNNER_TEMP/prev-findings/secret-findings.json" ]; then
+              cp "$RUNNER_TEMP/prev-findings/secret-findings.json" "$out"
+            fi
+          fi
       - name: Scan every commit, tag and published file for secrets
-        run: pwsh scripts/leak-scan.ps1 -All
+        run: pwsh scripts/leak-scan.ps1 -All -RecordPath "$RUNNER_TEMP/secret-findings.json"
+      - name: Upload redacted findings record
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ github.event_name == 'pull_request' && 'secret-history-findings-pr' || 'secret-history-findings' }}
+          path: ${{ runner.temp }}/secret-findings.json
+          if-no-files-found: warn
       - name: Self-test that the same scan finds a secret only in history
         run: pwsh tests/ci/secret_history_selftest.ps1

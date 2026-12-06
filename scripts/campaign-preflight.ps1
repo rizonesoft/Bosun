@@ -1,4 +1,4 @@
-# One command that proves the unattended campaign can run before anyone walks away (D00 T03 §9 and §10). Every check
+﻿# One command that proves the unattended campaign can run before anyone walks away (D00 T03 §9 and §10). Every check
 # prints ok or FAIL, and each FAIL names the command that fixes it. Exits 1 when any check fails, 2 on a bad argument.
 # Each check is named as it starts and its result carries the run's elapsed time; the checks that read only this
 # machine come first; a failing run ends with one ordered fix list (this account, then an elevated shell, then what
@@ -357,6 +357,78 @@ function Test-Protection {
   if ($wrong) {
     Fail "main's protection is partial: $($wrong -join '; ')" (Get-ProtectionMend $hostName $owner $name ($admins -eq $false -and -not $force -and -not $delete))
     return
+  }
+  $planWorkflow = Join-Path $Repo '.github/workflows/plan.yml'
+  if (Test-Path -LiteralPath $planWorkflow -PathType Leaf) {
+    try { $planText = [IO.File]::ReadAllText($planWorkflow, [Text.UTF8Encoding]::new($false, $true)) }
+    catch { Fail "plan workflow (.github/workflows/plan.yml) could not be read: $($_.Exception.Message)" 'fix the unreadable workflow file and run preflight again'; return }
+    $policyMatches = [regex]::Matches($planText, '(?m)^#\s*Required checks on main:\s*(.*)$')
+    if ($policyMatches.Count -ne 1) {
+      Fail "plan workflow (.github/workflows/plan.yml) is missing or repeats its '# Required checks on main: ...' policy declaration" "declare exactly one '# Required checks on main: none' (or comma-separated check names) line in .github/workflows/plan.yml"
+      return
+    }
+    $rawPolicy = $policyMatches[0].Groups[1].Value.Trim()
+    if (-not $rawPolicy) {
+      Fail "plan workflow (.github/workflows/plan.yml) has an empty '# Required checks on main:' policy declaration" "set '# Required checks on main: none' or a comma-separated list of check names in .github/workflows/plan.yml"
+      return
+    }
+    $rawParts = @($rawPolicy -split ',')
+    $parts = @($rawParts | ForEach-Object { $_.Trim() })
+    if (@($parts | Where-Object { -not $_ }).Count -gt 0) {
+      Fail "plan workflow (.github/workflows/plan.yml) has a malformed '# Required checks on main:' policy declaration ($rawPolicy)" "set '# Required checks on main: none' or a comma-separated list of non-empty check names in .github/workflows/plan.yml"
+      return
+    }
+    $declaredNone = ($parts.Count -eq 1 -and $parts[0] -ieq 'none')
+    if (-not $declaredNone -and @($parts | Where-Object { $_ -ieq 'none' }).Count -gt 0) {
+      Fail "plan workflow (.github/workflows/plan.yml) has a malformed '# Required checks on main:' policy declaration ($rawPolicy)" "use either '# Required checks on main: none' or a comma-separated list of check names in .github/workflows/plan.yml"
+      return
+    }
+    $effective = [Collections.Generic.List[string]]::new()
+    $effectiveSet = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $rsc = $got['required_status_checks']
+    if ($null -ne $rsc) {
+      if ($rsc -isnot [Collections.IDictionary]) {
+        Fail "main's protection returned an unreadable required_status_checks field" $unread
+        return
+      }
+      if ($rsc.Contains('checks') -and $null -ne $rsc['checks']) {
+        if ($rsc['checks'] -isnot [Collections.IList]) {
+          Fail "main's protection returned an unreadable required_status_checks.checks field" $unread
+          return
+        }
+        foreach ($entry in $rsc['checks']) {
+          if ($entry -is [Collections.IDictionary] -and $entry['context'] -is [string] -and $entry['context'].Trim()) {
+            $ctx = $entry['context'].Trim()
+            if ($effectiveSet.Add($ctx)) { $effective.Add($ctx) }
+          }
+        }
+      }
+      if ($rsc.Contains('contexts') -and $null -ne $rsc['contexts']) {
+        if ($rsc['contexts'] -isnot [Collections.IList]) {
+          Fail "main's protection returned an unreadable required_status_checks.contexts field" $unread
+          return
+        }
+        foreach ($ctx in $rsc['contexts']) {
+          if ($ctx -is [string] -and $ctx.Trim()) {
+            $trimmed = $ctx.Trim()
+            if ($effectiveSet.Add($trimmed)) { $effective.Add($trimmed) }
+          }
+        }
+      }
+    }
+    if ($declaredNone) {
+      if ($effective.Count -gt 0) {
+        Fail "plan workflow declares '# Required checks on main: none', but main's protection requires status check(s): $($effective -join ', ')" "remove the required status checks from main's branch protection or list them in '# Required checks on main:' in .github/workflows/plan.yml"
+        return
+      }
+    } else {
+      $claimed = @($parts | Select-Object -Unique)
+      $missing = @($claimed | Where-Object { -not $effectiveSet.Contains($_) })
+      if ($missing.Count -gt 0) {
+        Fail "plan workflow claims required check(s) on main missing from GitHub branch protection: $($missing -join ', ')" "add the missing required status check(s) to main's branch protection or update '# Required checks on main:' in .github/workflows/plan.yml"
+        return
+      }
+    }
   }
   Pass "main of $owner/$name is protected: force pushes and deletion refused, admins included"
 }

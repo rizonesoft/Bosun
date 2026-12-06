@@ -378,7 +378,7 @@ try {
   Check ($listedOrder -match 'the checks are space, owner, lock, tree') 'the default order starts with the checks that start no process'
   Check ((When $run '^checking owner\.\.\.') -lt $ownerAt) 'a check is named before its own result'
   # An instant check after a slow one: a clock for the whole run would give it the slow one's time too.
-  try { $timed = Stream "$slowGit;$system" @('-Only', 'tree,hold', '-ProbeSeconds', '3', '-HoldRecord', (Join-Path $work 'no-hold.json')) }
+  try { $timed = Stream "$slowGit;$system" @('-Only', 'tree,hold', '-ProbeSeconds', '3', '-HoldRecord', (Join-Path $work 'no-hold.json'), '-RunHold', (Join-Path $work 'no-run-hold.json')) }
   finally { Get-CimInstance Win32_Process -Filter "Name = 'PING.EXE'" | Where-Object { $_.CommandLine -like "*$marker*" } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction Ignore } }
   $secs = { param($pattern) $hit = $timed.Lines | Where-Object { $_.Line -match $pattern } | Select-Object -First 1; if ($hit -and $hit.Line -match '\((\d+\.\d) s\)$') { [double]$Matches[1] } else { -1 } }
   $treeSecs = & $secs '^FAIL .*(git|tree|status)'; $holdSecs = & $secs '^ok   no run holds the machine now'
@@ -457,6 +457,47 @@ try {
   Check ($r.Code -eq 1 -and $r.Text -match 'does not name a GitHub host and repository as GitHub spells them' -and -not (Test-Path -LiteralPath (Join-Path $work 'gh-odd.asked'))) 'a malformed origin gets no command, and gh is asked nothing'
   $help = Get-Content (Join-Path $repo 'scripts/campaign-preflight.ps1') -TotalCount 12 | Out-String
   Check ($help -match 'created on a branch that had none is undone with: gh api --hostname <host> --method DELETE repos/<owner>/<repo>/branches/main/protection') 'the header help says how to undo protection the fix created, and only that'
+
+  # Plan workflow required-checks policy vs GitHub branch protection (D00 T07 §10).
+  $realNullChecks = [ordered]@{ required_status_checks = $null; enforce_admins = @{ enabled = $true }; allow_force_pushes = @{ enabled = $false }; allow_deletions = @{ enabled = $false } } | ConvertTo-Json -Depth 6 -Compress
+  $realEmptyChecks = [ordered]@{ required_status_checks = @{ strict = $false; contexts = @(); checks = @() }; enforce_admins = @{ enabled = $true }; allow_force_pushes = @{ enabled = $false }; allow_deletions = @{ enabled = $false } } | ConvertTo-Json -Depth 6 -Compress
+  $realNonEmptyChecks = [ordered]@{ required_status_checks = @{ strict = $true; contexts = @('Plan gates'); checks = @(@{ context = 'Plan gates'; app_id = 15368 }) }; enforce_admins = @{ enabled = $true }; allow_force_pushes = @{ enabled = $false }; allow_deletions = @{ enabled = $false } } | ConvertTo-Json -Depth 6 -Compress
+  $realOtherChecks = [ordered]@{ required_status_checks = @{ strict = $true; contexts = @('Other check'); checks = @(@{ context = 'Other check'; app_id = 15368 }) }; enforce_admins = @{ enabled = $true }; allow_force_pushes = @{ enabled = $false }; allow_deletions = @{ enabled = $false } } | ConvertTo-Json -Depth 6 -Compress
+  $r = Preflight "$(Protection 'gh-real-none-null' $realNullChecks);$system" @('-Only', 'protection')
+  Check ($r.Code -eq 0) 'real plan.yml (# Required checks on main: none) passes against null required_status_checks'
+  $r = Preflight "$(Protection 'gh-real-none-empty' $realEmptyChecks);$system" @('-Only', 'protection')
+  Check ($r.Code -eq 0) 'real plan.yml (# Required checks on main: none) passes against empty required_status_checks'
+  $r = Preflight "$(Protection 'gh-real-none-nonempty' $realNonEmptyChecks);$system" @('-Only', 'protection')
+  Check ($r.Code -eq 1 -and $r.Text -match 'Plan gates') 'real plan.yml (# Required checks on main: none) fails against nonempty required_status_checks'
+
+  $policyRepo = Join-Path $work 'policy-repo'
+  git init -q -b main $policyRepo
+  git -C $policyRepo remote add origin 'https://github.com/owner/policy-test.git'
+  $policyWfDir = Join-Path $policyRepo '.github\workflows'
+  New-Item -ItemType Directory -Force $policyWfDir | Out-Null
+  $policyWf = Join-Path $policyWfDir 'plan.yml'
+
+  Set-Content $policyWf "name: plan`non:`n  push:`n" -Encoding utf8
+  $r = Preflight "$(Protection 'gh-policy-missing' $realNullChecks);$system" @('-Only', 'protection', '-Repo', $policyRepo)
+  Check ($r.Code -eq 1 -and $r.Text -match 'missing or repeats') 'plan.yml missing its Required checks on main declaration fails'
+
+  Set-Content $policyWf "name: plan`n# Required checks on main: Plan gates, , Secret scan`n" -Encoding utf8
+  $r = Preflight "$(Protection 'gh-policy-malformed' $realNullChecks);$system" @('-Only', 'protection', '-Repo', $policyRepo)
+  Check ($r.Code -eq 1 -and $r.Text -match 'malformed') 'plan.yml with a malformed Required checks on main declaration fails'
+
+  Set-Content $policyWf "name: plan`n# Required checks on main: none`n" -Encoding utf8
+  $r = Preflight "$(Protection 'gh-fake-none-null' $realNullChecks);$system" @('-Only', 'protection', '-Repo', $policyRepo)
+  Check ($r.Code -eq 0) 'fake plan.yml with none passes against null required_status_checks'
+  $r = Preflight "$(Protection 'gh-fake-none-nonempty' $realNonEmptyChecks);$system" @('-Only', 'protection', '-Repo', $policyRepo)
+  Check ($r.Code -eq 1 -and $r.Text -match 'Plan gates') 'fake plan.yml with none fails against nonempty required_status_checks'
+
+  Set-Content $policyWf "name: plan`n# Required checks on main: Plan gates`n" -Encoding utf8
+  $r = Preflight "$(Protection 'gh-claimed-null' $realNullChecks);$system" @('-Only', 'protection', '-Repo', $policyRepo)
+  Check ($r.Code -eq 1 -and $r.Text -match 'Plan gates') 'claimed required check missing from null required_status_checks fails naming it'
+  $r = Preflight "$(Protection 'gh-claimed-other' $realOtherChecks);$system" @('-Only', 'protection', '-Repo', $policyRepo)
+  Check ($r.Code -eq 1 -and $r.Text -match 'Plan gates') 'claimed required check missing from non-matching checks list fails naming it'
+  $r = Preflight "$(Protection 'gh-claimed-present' $realNonEmptyChecks);$system" @('-Only', 'protection', '-Repo', $policyRepo)
+  Check ($r.Code -eq 0) 'claimed required check present in required_status_checks passes'
 
   # A probe that hangs is stopped at its limit, with its whole tree.
   $marker = "-n 41 -w 1000 127.0.0.$((Get-Random -Maximum 200) + 2)"

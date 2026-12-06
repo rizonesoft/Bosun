@@ -1,4 +1,4 @@
-# Refuses a push that would publish a secret or a private string (D00 T05 §4). scripts/hooks/pre-push runs it with
+﻿# Refuses a push that would publish a secret or a private string (D00 T05 §4). scripts/hooks/pre-push runs it with
 # the refs git is about to push on standard input:
 #
 #   pwsh scripts/leak-scan.ps1 -Remote <name or URL>          the pre-push ref lines on standard input
@@ -26,7 +26,9 @@ param(
   # A scan outside a push (D00 T05 §6 to §8): the commits of a revision range, or every ref's history and annotated tag.
   # Neither reads standard input or lists a remote.
   [string]$Range,
-  [switch]$All
+  [switch]$All,
+  # Optional path to a durable, redacted, atomically updated JSON findings record (D00 T07 §10).
+  [string]$RecordPath
 )
 $ErrorActionPreference = 'Stop'
 $history = [bool]($All -or $Range)
@@ -48,6 +50,33 @@ function Invoke-Git([string[]]$arguments) {
   if ($LASTEXITCODE) { Stop-Scan "git $($arguments[0]) failed, so the outgoing commits could not be read" }
   @($out | ForEach-Object { "$_" })
 }
+
+function Read-FindingsRecord([string]$path) {
+  $map = @{}
+  if (-not $path) { return $map }
+  if (Test-Path -LiteralPath $path -PathType Container) { Stop-Scan "the findings record ($path) is a directory, not a file" }
+  if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $map }
+  try {
+    $raw = [IO.File]::ReadAllText($path, [Text.UTF8Encoding]::new($false, $true))
+    $doc = ConvertFrom-Json -InputObject $raw -AsHashtable -ErrorAction Stop
+  } catch {
+    Stop-Scan "the findings record ($path) could not be read or is not valid JSON"
+  }
+  if ($doc -isnot [Collections.IDictionary] -or -not $doc.Contains('schema_version') -or ($doc['schema_version'] -isnot [int] -and $doc['schema_version'] -isnot [long]) -or [int]$doc['schema_version'] -ne 1 -or -not $doc.Contains('findings') -or $doc['findings'] -isnot [Collections.IList]) {
+    Stop-Scan "the findings record ($path) has an invalid schema"
+  }
+  foreach ($entry in $doc['findings']) {
+    if ($entry -isnot [Collections.IDictionary] -or $entry['id'] -isnot [string] -or -not $entry['id'].Trim() -or
+        $entry['category'] -notin @('secret', 'deny', 'machine-path') -or
+        $entry['resolution'] -isnot [string] -or -not $entry['resolution'].Trim() -or
+        (($entry['occurrences'] -isnot [int] -and $entry['occurrences'] -isnot [long]) -or [int]$entry['occurrences'] -lt 1)) {
+      Stop-Scan "the findings record ($path) contains a malformed finding entry"
+    }
+    $map[$entry['id']] = $entry
+  }
+  return $map
+}
+$existingRecords = Read-FindingsRecord $RecordPath
 
 
 # Git writes the ref lines in UTF-8; they are read as bytes, never through the console's code page (437 here), so a
@@ -270,7 +299,12 @@ function Read-GitleaksReport([int]$code, [string]$text, [string]$what) {
 # Findings are kept as parts (commit, path, place, what) and printed only at the end, once every secret matched is
 # known, so no path shown anywhere holds any of them or a deny-list entry.
 $secrets = [Collections.Generic.List[string]]::new()
-function Add-Finding([string]$commit, [string]$path, [string]$place, [string]$what, [string]$fingerprint = '') { $failed.Add([pscustomobject]@{ Commit = $commit; Path = $path; Place = $place; What = $what; Fingerprint = $fingerprint }) }
+function Add-Finding([string]$commit, [string]$path, [string]$place, [string]$what, [string]$fingerprint = '', [string]$category = '', [string]$rawIdPath = '') {
+  $failed.Add([pscustomobject]@{
+    Commit = $commit; Path = $path; Place = $place; What = $what; Fingerprint = $fingerprint
+    Category = $category; RawIdPath = $(if ($rawIdPath) { $rawIdPath } else { $path })
+  })
+}
 # The owner's machine paths (D00 T05 §8): every file each outgoing commit adds or changes is checked as git publishes
 # it, its blob, by scripts/machine-path-check.ps1, so a path added in one commit and removed in the next, fixed only in
 # the working tree, or kept in a symbolic link's target, is still refused. Its lines name files and line numbers, never
@@ -289,9 +323,9 @@ if (-not $history -and ($outgoing.Count -or $tagObjects.Count)) {
   foreach ($line in $said) {
     if ("$line" -match '^machine-path-check: (.+?): (its name|line .*)$') {
       $named, $where = $Matches[1], $Matches[2]
-      if ($named -eq 'a path') { Add-Finding '' $null 'a path' "machine path ($where)" }
-      elseif ($named -match '^the (message of commit|annotation of tag) ') { Add-Finding '' $null $named "machine path ($where)" }
-      else { Add-Finding '' $named ($where -replace '^line ', '') 'machine path' }
+      if ($named -eq 'a path') { Add-Finding '' $null 'a path' "machine path ($where)" '' 'machine-path' }
+      elseif ($named -match '^the (message of commit|annotation of tag) ') { Add-Finding '' $null $named "machine path ($where)" '' 'machine-path' }
+      else { Add-Finding '' $named ($where -replace '^line ', '') 'machine path' '' 'machine-path' }
     }
   }
 }
@@ -313,7 +347,7 @@ if ($outgoing.Count) {
   foreach ($f in $findings) {
     if ($f.Secret) { $secrets.Add("$($f.Secret)") }
     if ($f.Match) { $secrets.Add("$($f.Match)") }
-    Add-Finding "$($f.Commit)" "$($f.File)" "$($f.StartLine)" "secret ($($f.RuleID))" "$($f.Fingerprint)"
+    Add-Finding "$($f.Commit)" "$($f.File)" "$($f.StartLine)" "secret ($($f.RuleID))" "$($f.Fingerprint)" 'secret'
   }
 }
 # --- the deny list over what the outgoing commits publish ---
@@ -335,7 +369,10 @@ if ($deny.Count -and $outgoing.Count) {
       $step = if ($status -match '^[RC]') { 2 } else { 1 }
       $published = if ($r + $step -lt $records.Count) { $records[$r + $step] } else { $null }
       $r += $step
-      if ($status -notmatch '^D' -and $published -and (Test-DenyBytes $published)) { Add-Finding $c 'a path' '' 'deny-list entry (in a file name)'; break }
+      if ($status -notmatch '^D' -and $published -and (Test-DenyBytes $published)) {
+        $utf8Path = [Text.Encoding]::UTF8.GetString($published)
+        if (-not (Test-Deny $utf8Path)) { Add-Finding $c 'a path' '' 'deny-list entry (in a file name)' '' 'deny' ([Convert]::ToHexString($published)) }
+      }
     }
     for ($i = 0; $i -lt $tokens.Count; $i++) {
       if (-not $tokens[$i].StartsWith(':')) { continue }
@@ -344,7 +381,7 @@ if ($deny.Count -and $outgoing.Count) {
       $path = if ($status -match '^[RC]') { $tokens[$i + 2]; $i += 2 } else { $tokens[$i + 1]; $i += 1 }
       if ($status -match '^D') { continue }
       # The path is published even for a submodule entry (an embedded checkout added by mistake), so it is checked first.
-      if (Test-Deny $path) { Add-Finding $c $path '' 'deny-list entry (in a file name)'; continue }
+      if (Test-Deny $path) { Add-Finding $c $path '' 'deny-list entry (in a file name)' '' 'deny'; continue }
       if ($fields[1] -eq '160000') { continue }
       # What the commit adds: a line holding an entry counts only when the new file has more of that line than the
       # parent's version did, so an edit around an entry already published, or a cleanup removing one, is not refused.
@@ -363,7 +400,7 @@ if ($deny.Count -and $outgoing.Count) {
           $number++
           if (-not (Test-Deny $text)) { continue }
           $seen[$text] = 1 + [int]$seen[$text]
-          if ($seen[$text] -gt [int]$had[$text]) { Add-Finding $c $path "$number" 'deny-list entry'; $reported = $true; break }
+          if ($seen[$text] -gt [int]$had[$text]) { Add-Finding $c $path "$number" 'deny-list entry' '' 'deny'; $reported = $true; break }
         }
         if ($reported) { break }
       }
@@ -373,7 +410,7 @@ if ($deny.Count -and $outgoing.Count) {
     # Git itself re-encodes by the commit's encoding header (Windows-1250, Shift-JIS or any other it knows), so its UTF-8
     # rendering of the message and identities is read too.
     $asGit = [Text.Encoding]::UTF8.GetString((Get-GitBytes @('log', '-1', '--encoding=UTF-8', '--format=%an%n%ae%n%cn%n%ce%n%B', $c)))
-    if ((Test-Deny $asGit) -or @(ConvertFrom-Blob (Get-GitBytes @('cat-file', 'commit', $c)) | Where-Object { Test-Deny $_ }).Count) { Add-Finding $c $null 'commit message or author' 'deny-list entry' }
+    if ((Test-Deny $asGit) -or @(ConvertFrom-Blob (Get-GitBytes @('cat-file', 'commit', $c)) | Where-Object { Test-Deny $_ }).Count) { Add-Finding $c $null 'commit message or author' 'deny-list entry' '' 'deny' }
   }
 }
 # --- gitleaks over bytes the patch scan above cannot see ---
@@ -416,7 +453,7 @@ function Invoke-SecretScans {
     $lineThere = $at - $starts[[Math]::Max(0, $n)] + 1
     $fingerprint = "$($item.Commit):$(if ($item.Path) { $item.Path } else { $item.Place }):$($f.RuleID):$lineThere"
     if ($ignored.Contains($fingerprint)) { continue }
-    Add-Finding $item.Commit $item.Path "$(if ($item.Path) { $lineThere } else { $item.Place })" "secret ($($f.RuleID)) in $($item.What)" $fingerprint
+    Add-Finding $item.Commit $item.Path "$(if ($item.Path) { $lineThere } else { $item.Place })" "secret ($($f.RuleID)) in $($item.What)" $fingerprint 'secret'
   }
 }
 # Files whose content git leaves out of the patch, by git's own judgement (`diff-tree --numstat` gives "-" for them):
@@ -484,16 +521,16 @@ if ($deny.Count) {
   # One check of every ref name, by its bytes: git's own when it gave them on standard input, else -Updates in UTF-8.
   if (-not $stdinBytes -and $Updates) { $stdinBytes = [Text.UTF8Encoding]::new($false).GetBytes(($Updates -join "`n")) }
   # A history scan has no ref lines: each ref it read (-All) is checked by its name as git lists it.
-  if ($history) { foreach ($ref in $refNames) { if (Test-Deny $ref.Name) { Add-Finding $ref.Sha $null 'the name of the ref pushing this tip' 'deny-list entry (in its name)' } } }
+  if ($history) { foreach ($ref in $refNames) { if (Test-Deny $ref.Name) { Add-Finding $ref.Sha $null 'the name of the ref pushing this tip' 'deny-list entry (in its name)' '' 'deny' $ref.Name } } }
   if ($stdinBytes) {
     foreach ($line in (Split-Bytes $stdinBytes 10)) {
       $fields = Split-Bytes $line 32
-      if ($fields.Count -ge 4 -and [Text.Encoding]::ASCII.GetString($fields[1]) -ne $zero -and (Test-DenyBytes $fields[2])) { Add-Finding ([Text.Encoding]::ASCII.GetString($fields[1])) $null 'the name of the ref pushing this tip' 'deny-list entry (in its name)' }
+      if ($fields.Count -ge 4 -and [Text.Encoding]::ASCII.GetString($fields[1]) -ne $zero -and (Test-DenyBytes $fields[2])) { Add-Finding ([Text.Encoding]::ASCII.GetString($fields[1])) $null 'the name of the ref pushing this tip' 'deny-list entry (in its name)' '' 'deny' ([Convert]::ToHexString($fields[2])) }
     }
   }
 
   foreach ($tag in $tags) {
-    if (Test-Deny $tag.Name) { Add-Finding $tag.Object $null 'a tag or other object being pushed' 'deny-list entry (in its name)'; continue }
+    if (Test-Deny $tag.Name) { Add-Finding $tag.Object $null 'a tag or other object being pushed' 'deny-list entry (in its name)' '' 'deny' $tag.Name; continue }
     # Everything the tag sends that the destination lacks, as git itself lists it: the tag objects down its chain, and,
     # for a tag that does not peel to a commit, the trees, paths and files it publishes. Commits are checked above,
     # by what each adds, so only objects reached without a commit are read here.
@@ -511,10 +548,94 @@ if ($deny.Count) {
       elseif (-not $peelsToCommit -and $type -eq 'blob') { $hit = @(ConvertFrom-Blob (Get-GitBytes @('cat-file', 'blob', $object)) | Where-Object { Test-Deny $_ }).Count -gt 0 }
       if ($hit) { break }
     }
-    if ($hit) { Add-Finding $tag.Object $null 'a tag or other object being pushed' 'deny-list entry (in an annotation, or a file or path it publishes)' }
+    if ($hit) { Add-Finding $tag.Object $null 'a tag or other object being pushed' 'deny-list entry (in an annotation, or a file or path it publishes)' '' 'deny' $tag.Name }
   }
 }
 Invoke-SecretScans
+function Test-Sensitive([string]$value) {
+  if (-not $value) { return $false }
+  if (Test-Deny $value) { return $true }
+  foreach ($s in $secrets) { if ($s -and $value.IndexOf($s, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true } }
+  $false
+}
+if ($RecordPath) {
+  $currentById = @{}
+  foreach ($f in $failed) {
+    $cat = if ($f.Category) { $f.Category } else { 'secret' }
+    $rawPath = if ($null -ne $f.RawIdPath) { "$($f.RawIdPath)" } else { '' }
+    $rawPlace = if ($null -ne $f.Place) { "$($f.Place)" } else { '' }
+    $rawFp = if ($null -ne $f.Fingerprint) { "$($f.Fingerprint)" } else { '' }
+    $idBytes = [Text.UTF8Encoding]::new($false).GetBytes((@($cat, "$($f.Commit)", $rawPath, $rawPlace, "$($f.What)", $rawFp) -join "`0"))
+    $id = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($idBytes)).ToLowerInvariant()
+    if ($currentById.ContainsKey($id)) { continue }
+    $pathHidden = $f.Path -and (Test-Sensitive $f.Path)
+    if ($pathHidden) {
+      $safePlace = 'a path'
+    } else {
+      $basePlace = if (-not $f.Path) { $f.Place } else { [regex]::Replace($f.Path, '[\x00-\x1F\x7F]', { param($m) '\x{0:x2}' -f [int][char]$m.Value }) }
+      if ($f.Path -and $f.Place) { $basePlace = "${basePlace}:$($f.Place)" }
+      $safePlace = if (Test-Sensitive $basePlace) { 'a path' } else { $basePlace }
+    }
+    $safeFp = if (-not $f.Fingerprint -or $pathHidden -or (Test-Sensitive $f.Fingerprint)) { $null } else { "$($f.Fingerprint)" }
+    $currentById[$id] = [ordered]@{
+      id = $id
+      category = $cat
+      commit = "$($f.Commit)"
+      place = $safePlace
+      rule = "$($f.What)"
+      fingerprint = $safeFp
+      occurrences = 1
+      resolution = 'open'
+    }
+  }
+  $denyRan = Test-Path -LiteralPath $denyPath
+  $merged = @{}
+  foreach ($id in $existingRecords.Keys) {
+    $prev = $existingRecords[$id]
+    if ($currentById.ContainsKey($id)) {
+      $cur = $currentById[$id]
+      $cur['occurrences'] = [int]$prev['occurrences'] + 1
+      $cur['resolution'] = 'open'
+      $merged[$id] = $cur
+    } else {
+      $prevCat = "$($prev['category'])"
+      $prevRes = "$($prev['resolution'])"
+      $covered = [bool]$All -and (($prevCat -eq 'secret') -or ($prevCat -eq 'deny' -and $denyRan))
+      $nextRes = if ($covered -and $prevRes -eq 'open') { 'resolved' } else { $prevRes }
+      $merged[$id] = [ordered]@{
+        id = "$($prev['id'])"
+        category = $prevCat
+        commit = "$($prev['commit'])"
+        place = "$($prev['place'])"
+        rule = "$($prev['rule'])"
+        fingerprint = $prev['fingerprint']
+        occurrences = [int]$prev['occurrences']
+        resolution = $nextRes
+      }
+    }
+  }
+  foreach ($id in $currentById.Keys) {
+    if (-not $merged.ContainsKey($id)) { $merged[$id] = $currentById[$id] }
+  }
+  $orderedFindings = @($merged.Keys | Sort-Object | ForEach-Object { $merged[$_] })
+  $payload = [ordered]@{
+    schema_version = 1
+    updated_at = [DateTimeOffset]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+    findings = $orderedFindings
+  }
+  $jsonOut = $payload | ConvertTo-Json -Depth 6
+  $fullRecordPath = [IO.Path]::GetFullPath($RecordPath)
+  $parentDir = Split-Path -Parent $fullRecordPath
+  $tmpPath = "$fullRecordPath.$PID.$([guid]::NewGuid().ToString('N')).tmp"
+  try {
+    if ($parentDir -and -not (Test-Path -LiteralPath $parentDir)) { New-Item -ItemType Directory -Force -Path $parentDir | Out-Null }
+    [IO.File]::WriteAllText($tmpPath, $jsonOut + "`n", [Text.UTF8Encoding]::new($false))
+    [IO.File]::Move($tmpPath, $fullRecordPath, $true)
+  } catch {
+    Remove-Item -LiteralPath $tmpPath -Force -ErrorAction Ignore
+    Stop-Scan "the findings record ($RecordPath) could not be written: $($_.Exception.Message)"
+  }
+}
 if ($failed.Count) {
   $lines = foreach ($f in $failed) {
     $hidden = $f.Path -and ((Test-Deny $f.Path) -or @($secrets | Where-Object { $_ -and $f.Path.IndexOf($_, [StringComparison]::OrdinalIgnoreCase) -ge 0 }).Count)
