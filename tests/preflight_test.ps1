@@ -508,6 +508,10 @@ try {
   $r = Preflight "$(Protection 'gh-policy-empty-nextline' $realNullChecks);$system" @('-Only', 'protection', '-Repo', $policyRepo)
   Check ($r.Code -eq 1 -and $r.Text -match 'empty') 'empty Required checks on main declaration does not consume next line and fails'
 
+  [IO.File]::WriteAllText($policyWf, "name: plan`r`n# Required checks on main: none`r`non:`r`n", [Text.UTF8Encoding]::new($false))
+  $r = Preflight "$(Protection 'gh-policy-crlf' $realNullChecks);$system" @('-Only', 'protection', '-Repo', $policyRepo)
+  Check ($r.Code -eq 0) 'CRLF plan.yml with # Required checks on main: none passes against null required_status_checks'
+
   Set-Content $policyWf "name: plan`n# Required checks on main: none`n" -Encoding utf8
   $malformedChecksEntry = [ordered]@{ required_status_checks = @{ strict = $false; checks = @(@{}) }; enforce_admins = @{ enabled = $true }; allow_force_pushes = @{ enabled = $false }; allow_deletions = @{ enabled = $false } } | ConvertTo-Json -Depth 6 -Compress
   $r = Preflight "$(Protection 'gh-malformed-checks-entry' $malformedChecksEntry);$system" @('-Only', 'protection', '-Repo', $policyRepo)

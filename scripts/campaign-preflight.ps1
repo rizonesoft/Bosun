@@ -362,7 +362,7 @@ function Test-Protection {
   if (Test-Path -LiteralPath $planWorkflow -PathType Leaf) {
     try { $planText = [IO.File]::ReadAllText($planWorkflow, [Text.UTF8Encoding]::new($false, $true)) }
     catch { Fail "plan workflow (.github/workflows/plan.yml) could not be read: $($_.Exception.Message)" 'fix the unreadable workflow file and run preflight again'; return }
-    $policyMatches = [regex]::Matches($planText, '(?m)^#[ \t]*Required checks on main:[ \t]*([^\r\n]*)$')
+    $policyMatches = [regex]::Matches($planText, '(?m)^#[ \t]*Required checks on main:[ \t]*([^\r\n]*)\r?$')
     if ($policyMatches.Count -ne 1) {
       Fail "plan workflow (.github/workflows/plan.yml) is missing or repeats its '# Required checks on main: ...' policy declaration" "declare exactly one '# Required checks on main: none' (or comma-separated check names) line in .github/workflows/plan.yml"
       return
