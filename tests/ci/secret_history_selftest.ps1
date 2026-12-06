@@ -191,16 +191,20 @@ try {
   Check 'plan.yml invokes scripts/check-gitleaks-pin.ps1 on schedule or workflow_dispatch' ($wf -match "scripts/check-gitleaks-pin\.ps1 -PinnedVersion 8\.30\.1")
 
   # 7. scripts/check-gitleaks-pin.ps1 against newer upstream, adopted 8.30.1, and unavailable upstream.
+  function ConvertTo-FileUri([string]$filePath) {
+    $norm = [IO.Path]::GetFullPath($filePath).Replace('\', '/')
+    if ($norm.StartsWith('/')) { "file://$norm" } else { "file:///$norm" }
+  }
   $pinScript = Join-Path $repoRoot 'scripts/check-gitleaks-pin.ps1'
   $newerJson = Join-Path $work 'release-newer.json'
   [IO.File]::WriteAllText($newerJson, '{"tag_name":"v8.31.0"}', [Text.UTF8Encoding]::new($false))
-  $outNewer = & $pwsh -NoProfile -File $pinScript -PinnedVersion '8.30.1' -ReleaseUrl ([uri]$newerJson).AbsoluteUri 2>&1 | Out-String; $codeNewer = $LASTEXITCODE
-  Check 'check-gitleaks-pin logs advisory notice naming pinned and newer version' ($codeNewer -eq 0 -and $outNewer -match 'notice:' -and $outNewer -match '8\.31\.0' -and $outNewer -match '8\.30\.1')
+  $outNewer = & $pwsh -NoProfile -File $pinScript -PinnedVersion '8.30.1' -ReleaseUrl (ConvertTo-FileUri $newerJson) 2>&1 | Out-String; $codeNewer = $LASTEXITCODE
+  Check 'check-gitleaks-pin logs advisory notice naming pinned and newer version' ($codeNewer -eq 0 -and $outNewer -match 'notice:' -and $outNewer -match '8\.31\.0' -and $outNewer -match '8\.30\.1') "($outNewer)"
 
   $sameJson = Join-Path $work 'release-same.json'
   [IO.File]::WriteAllText($sameJson, '{"tag_name":"v8.30.1"}', [Text.UTF8Encoding]::new($false))
-  $outSame = & $pwsh -NoProfile -File $pinScript -PinnedVersion '8.30.1' -ReleaseUrl ([uri]$sameJson).AbsoluteUri 2>&1 | Out-String; $codeSame = $LASTEXITCODE
-  Check 'check-gitleaks-pin reports up-to-date for adopted 8.30.1 with no upgrade notice' ($codeSame -eq 0 -and $outSame -match 'up-to-date' -and $outSame -notmatch 'notice: newer')
+  $outSame = & $pwsh -NoProfile -File $pinScript -PinnedVersion '8.30.1' -ReleaseUrl (ConvertTo-FileUri $sameJson) 2>&1 | Out-String; $codeSame = $LASTEXITCODE
+  Check 'check-gitleaks-pin reports up-to-date for adopted 8.30.1 with no upgrade notice' ($codeSame -eq 0 -and $outSame -match 'up-to-date' -and $outSame -notmatch 'notice: newer') "($outSame)"
 
   $outUnavail = & $pwsh -NoProfile -File $pinScript -PinnedVersion '8.30.1' -ReleaseUrl 'http://127.0.0.1:1/unreachable' -TimeoutSeconds 2 2>&1 | Out-String; $codeUnavail = $LASTEXITCODE
   Check 'check-gitleaks-pin logs warning and exits 0 when upstream is unavailable' ($codeUnavail -eq 0 -and $outUnavail -match 'warning:' -and $outUnavail -match '8\.30\.1')
