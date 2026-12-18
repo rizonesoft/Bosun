@@ -37,6 +37,7 @@ Notable changes to Bosun are recorded here. The format follows [Keep a Changelog
 
 ### Fixed
 
+- `bosun run`: waiting jobs now take freed slots in the order they arrived. Before, each waiter checked the slots every half second and whichever looked first took one, so a newer job could overtake one that had waited longer, and a job with `--or-skip` could reach its deadline still waiting.
 - The review dispatcher's tests stop the whole process tree on a timeout. Python's own timeout killed only the dispatcher, and a fake reviewer flooding stderr kept running until it filled the disk.
 
 - The WSL side now installs from a folder WSL can read, even when it can't see the drive holding the repository.

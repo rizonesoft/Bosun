@@ -178,15 +178,21 @@ bool parse_options(const std::vector<std::wstring>& args, Options& o) {
 
 // Slot mutexes are opened by processes of either integrity level, so the
 // descriptor grants the session's users access and carries a medium label.
-HANDLE open_slot(const std::wstring& ns, int i) {
+HANDLE open_queue_mutex(const std::wstring& name) {
     PSECURITY_DESCRIPTOR sd = nullptr;
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:(A;;GA;;;AU)S:(ML;;NW;;;ME)", SDDL_REVISION_1, &sd, nullptr)) return nullptr;
     SECURITY_ATTRIBUTES sa{sizeof(sa), sd, FALSE};
-    std::wstring name = L"Local\\" + ns + L".Slot." + std::to_wstring(i);
     HANDLE h = CreateMutexW(&sa, FALSE, name.c_str());
     LocalFree(sd);
     return h;
 }
+
+HANDLE open_slot(const std::wstring& ns, int i) { return open_queue_mutex(L"Local\\" + ns + L".Slot." + std::to_wstring(i)); }
+
+// The namespace's line: waiters block on it in one kernel wait each, which the kernel grants in the order they began
+// waiting, and only its owner looks for a slot. So a slot that frees goes to the job that has waited longest, never to
+// whichever poller happens to look first.
+HANDLE open_line(const std::wstring& ns) { return open_queue_mutex(L"Local\\" + ns + L".Line"); }
 
 // Whether slot i's mutex exists now: only while some process has a handle to it, a holder above all. Opened, never
 // created, so asking makes no slot (D03 T02 §3: a slot above a lowered limit is found even with its record gone).
@@ -211,6 +217,11 @@ constexpr int kSkipped = 75;  // bosun run's exit code for a skipped job (EX_TEM
 // why it waits ("slot" while every slot it may take is held, "memory" while a free slot's floor is unmet) each time
 // that changes, so the waiter's record says why without being rewritten on every poll.
 Slot acquire_slot(const Options& o, const std::function<void(const char*)>& reason = {}) {
+    HANDLE line = open_line(o.ns);
+    if (!line) {
+        std::cerr << "[bosun] cannot open the queue's line, error " << GetLastError() << "\n";
+        ExitProcess(70);
+    }
     std::vector<HANDLE> handles;
     for (int i = 0; i < o.slots; ++i) {
         HANDLE h = open_slot(o.ns, i);
@@ -223,14 +234,41 @@ Slot acquire_slot(const Options& o, const std::function<void(const char*)>& reas
     auto start = std::chrono::steady_clock::now();
     bool announced = false;
     const char* told = "slot";  // what the waiter record already says
+    // Leaves the line to the next job, and with it every slot handle but the one taken.
+    auto leave = [&](int taken) {
+        ReleaseMutex(line);
+        CloseHandle(line);
+        for (int j = 0; j < o.slots; ++j)
+            if (j != taken) CloseHandle(handles[j]);
+    };
+    // Its place in line: one wait for the whole of max_wait, since a wait that ends and begins again goes to the back.
+    // A holder that died leaves the line abandoned, which still hands it on.
+    DWORD in_line = WaitForSingleObject(line, 0);
+    if (in_line == WAIT_TIMEOUT) {
+        std::cerr << "[bosun] waiting in line for a build slot\n";
+        announced = true;
+        DWORD ms = INFINITE;
+        if (o.max_wait_s) ms = static_cast<DWORD>(std::min<uint64_t>(o.max_wait_s * 1000, INFINITE - 1));
+        in_line = WaitForSingleObject(line, ms);
+    }
+    if (in_line != WAIT_OBJECT_0 && in_line != WAIT_ABANDONED) {
+        auto waited = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - start).count();
+        CloseHandle(line);
+        for (HANDLE h : handles) CloseHandle(h);
+        if (o.or_skip) {
+            std::cerr << "[bosun] waited " << waited << " s, not started (the place is held)\n";
+            return {nullptr, -1, true};
+        }
+        std::cerr << "[bosun] waited " << waited << " s, starting anyway without a slot\n";
+        return {};
+    }
     for (;;) {
         const char* why = "slot";
         for (int i = 0; i < o.slots; ++i) {
             DWORD w = WaitForSingleObject(handles[i], 0);
             if (w != WAIT_OBJECT_0 && w != WAIT_ABANDONED) continue;
             if (dm::slot_admits(i, available_mb(), o.min_avail_mb, o.or_skip)) {
-                for (int j = 0; j < o.slots; ++j)
-                    if (j != i) CloseHandle(handles[j]);
+                leave(i);
                 return {handles[i], i, false};
             }
             ReleaseMutex(handles[i]);
@@ -240,7 +278,7 @@ Slot acquire_slot(const Options& o, const std::function<void(const char*)>& reas
         told = why;
         auto waited = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - start).count();
         if (o.max_wait_s && static_cast<uint64_t>(waited) >= o.max_wait_s) {
-            for (HANDLE h : handles) CloseHandle(h);
+            leave(-1);
             if (o.or_skip) {
                 std::cerr << "[bosun] waited " << waited << " s, not started (" << (std::strcmp(why, "memory") == 0 ? "memory" : "the place is held") << ")\n";
                 return {nullptr, -1, true};

@@ -55,6 +55,20 @@ $o = MaxOverlap $f
 Check ($o -eq 2) "6 jobs on 2 slots overlap by exactly 2 (got $o)"
 Check ((Get-Content -LiteralPath $f | Where-Object { $_ -like 'end*' }).Count -eq 6) 'all 6 jobs finished'
 
+# A freed slot goes to the job that has waited longest: four jobs queued in turn behind a holder start in that order.
+# Before the line, every waiter polled the slots and whichever looked first took the freed one.
+$holder = Start-Process $bosun -ArgumentList 'run','--ns',$ns,'--slots','1','--min-avail-mb','0','--',(Q $sleeper),(Q (Join-Path $work 'order0.txt')),'4000' -PassThru -WindowStyle Hidden
+$null = Wait-Until { Test-Path -LiteralPath (Join-Path $work 'order0.txt') }
+$jobs = foreach ($n in 1..4) {
+  Start-Process $bosun -ArgumentList 'run','--ns',$ns,'--slots','1','--min-avail-mb','0','--',(Q $sleeper),(Q (Join-Path $work "order$n.txt")),'300' -PassThru -WindowStyle Hidden
+  $null = Wait-Until { @(Records | Where-Object Name -like 'wait-*').Count -ge $n }
+  Start-Sleep -Milliseconds 300  # past the waiter record, into the line's wait
+}
+@($holder) + $jobs | Wait-Process -Timeout 60
+$starts = foreach ($n in 1..4) { [uint64]((Get-Content -LiteralPath (Join-Path $work "order$n.txt") | Where-Object { $_ -like 'start*' } | Select-Object -First 1) -split ' ')[1] }
+$order = (1..4 | Sort-Object { $starts[$_ - 1] }) -join ','
+Check ($order -eq '1,2,3,4') "queued jobs start in the order they arrived (got $order)"
+
 # The memory gate holds slot 1 shut, so jobs run one at a time.
 $f = Join-Path $work 'gate.txt'
 $jobs = 1..3 | ForEach-Object { Start-Process $bosun -ArgumentList 'run','--ns',$ns,'--slots','2','--min-avail-mb','99999999','--',(Q $sleeper),(Q $f),'500' -PassThru -WindowStyle Hidden }
