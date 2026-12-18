@@ -54,7 +54,7 @@ Sessions and editors stay open as normal. Only commands wrapped in `bosun run` q
 ## How does the queue decide?
 
 - There are 2 slots by default, shared by Windows and WSL.
-- Waiting jobs form one line: a freed slot goes to the job that has waited longest, on either side.
+- Waiting jobs form one line: a freed slot goes to the job that has waited longest, on either side. A job that its own memory floor keeps out of a free slot steps aside, so the next job in line can take that slot, and rejoins at the back.
 - The first slot always admits a job. The second needs 6 GB available on Windows, and in WSL also 3 GB available inside the VM.
 - After 15 minutes a waiting job starts anyway, with a warning.
 - A crashed job frees its slot immediately.

@@ -185,6 +185,17 @@ Check ("$lone".Trim() -eq '0') "without --or-skip the first slot still admits a 
 & $bosun run --ns $ns --slots 1 --min-avail-mb 0 --max-wait 1 --or-skip -- $sleeper (Join-Path $work 'skip4.txt') 1
 Check ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath (Join-Path $work 'skip4.txt'))) '--or-skip runs the job when its place is free'
 Check (@(Records | Where-Object Name -like 'wait-*').Count -eq 0) 'a skipped job leaves no waiter record'
+# A job at the front of the line that its own memory floor keeps out of a free slot steps aside: a later job whose
+# floor is met takes the slot instead of waiting behind it until its deadline.
+$blocked = Start-Process $bosun -ArgumentList 'run','--ns',$ns,'--slots','1','--min-avail-mb','99999999','--max-wait','5','--or-skip','--',(Q $sleeper),(Q (Join-Path $work 'skip5.txt')),'1' -PassThru -WindowStyle Hidden
+$null = $blocked.Handle  # kept open, so its exit code can be read once it ends
+$null = Wait-Until { @(Records | Where-Object Name -like 'wait-*').Count -ge 1 }
+Start-Sleep -Milliseconds 300
+& $bosun run --ns $ns --slots 1 --min-avail-mb 0 --max-wait 4 --or-skip -- $sleeper (Join-Path $work 'skip6.txt') 1 2>$null
+Check ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath (Join-Path $work 'skip6.txt'))) "a job blocked by its own memory floor never holds a free slot from the job behind it (exit $LASTEXITCODE)"
+# It ends at its own deadline, skipped, and cleans up its record as a skipped job does.
+$blocked | Wait-Process -Timeout 20
+Check ($blocked.ExitCode -eq 75) "and the job that stepped aside still skips at its deadline (got $($blocked.ExitCode))"
 
 # A job in one namespace takes its place in another, and still passes through in its own.
 $other = "${ns}Other"

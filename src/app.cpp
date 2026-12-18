@@ -234,56 +234,64 @@ Slot acquire_slot(const Options& o, const std::function<void(const char*)>& reas
     auto start = std::chrono::steady_clock::now();
     bool announced = false;
     const char* told = "slot";  // what the waiter record already says
-    // Leaves the line to the next job, and with it every slot handle but the one taken.
-    auto leave = [&](int taken) {
-        ReleaseMutex(line);
-        CloseHandle(line);
+    // Every slot handle but the one taken.
+    auto close_slots = [&](int taken) {
         for (int j = 0; j < o.slots; ++j)
             if (j != taken) CloseHandle(handles[j]);
     };
-    // Its place in line: one wait for the whole of max_wait, since a wait that ends and begins again goes to the back.
-    // A holder that died leaves the line abandoned, which still hands it on.
-    DWORD in_line = WaitForSingleObject(line, 0);
-    if (in_line == WAIT_TIMEOUT) {
-        std::cerr << "[bosun] waiting in line for a build slot\n";
-        announced = true;
-        DWORD ms = INFINITE;
-        if (o.max_wait_s) ms = static_cast<DWORD>(std::min<uint64_t>(o.max_wait_s * 1000, INFINITE - 1));
-        in_line = WaitForSingleObject(line, ms);
-    }
-    if (in_line != WAIT_OBJECT_0 && in_line != WAIT_ABANDONED) {
-        auto waited = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - start).count();
-        CloseHandle(line);
-        for (HANDLE h : handles) CloseHandle(h);
-        if (o.or_skip) {
-            std::cerr << "[bosun] waited " << waited << " s, not started (the place is held)\n";
-            return {nullptr, -1, true};
-        }
-        std::cerr << "[bosun] waited " << waited << " s, starting anyway without a slot\n";
-        return {};
-    }
-    for (;;) {
-        const char* why = "slot";
-        for (int i = 0; i < o.slots; ++i) {
-            DWORD w = WaitForSingleObject(handles[i], 0);
-            if (w != WAIT_OBJECT_0 && w != WAIT_ABANDONED) continue;
-            if (dm::slot_admits(i, available_mb(), o.min_avail_mb, o.or_skip)) {
-                leave(i);
-                return {handles[i], i, false};
+    const char* why = "slot";
+    for (bool in_line = false;;) {
+        auto waited_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+        bool over = o.max_wait_s && static_cast<uint64_t>(waited_ms) >= o.max_wait_s * 1000;
+        if (!in_line && !over) {
+            // Its place in line: one wait for the rest of max_wait, since a wait that ends and begins again goes to the
+            // back. A holder that died leaves the line abandoned, which still hands it on.
+            DWORD ms = INFINITE;
+            if (o.max_wait_s) ms = static_cast<DWORD>(std::min<uint64_t>(o.max_wait_s * 1000 - static_cast<uint64_t>(waited_ms), INFINITE - 1));
+            DWORD w = WaitForSingleObject(line, 0);
+            if (w == WAIT_TIMEOUT) {
+                if (!announced) {
+                    std::cerr << "[bosun] waiting in line for a build slot\n";
+                    announced = true;
+                }
+                w = WaitForSingleObject(line, ms);
             }
-            ReleaseMutex(handles[i]);
-            why = "memory";
+            in_line = w == WAIT_OBJECT_0 || w == WAIT_ABANDONED;
         }
-        if (reason && std::strcmp(why, told) != 0) reason(why);
-        told = why;
-        auto waited = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - start).count();
-        if (o.max_wait_s && static_cast<uint64_t>(waited) >= o.max_wait_s) {
-            leave(-1);
+        if (in_line) {
+            why = "slot";
+            for (int i = 0; i < o.slots; ++i) {
+                DWORD w = WaitForSingleObject(handles[i], 0);
+                if (w != WAIT_OBJECT_0 && w != WAIT_ABANDONED) continue;
+                if (dm::slot_admits(i, available_mb(), o.min_avail_mb, o.or_skip)) {
+                    ReleaseMutex(line);
+                    CloseHandle(line);
+                    close_slots(i);
+                    return {handles[i], i, false};
+                }
+                ReleaseMutex(handles[i]);
+                why = "memory";
+            }
+            if (reason && std::strcmp(why, told) != 0) reason(why);
+            told = why;
+            // A slot is free but this job's own memory floor is unmet: it steps aside, so the next job in line, whose
+            // floor may be lower, can take that slot, and rejoins the line at the back. Only a job waiting for a slot
+            // keeps its place at the front.
+            if (std::strcmp(why, "memory") == 0) {
+                ReleaseMutex(line);
+                in_line = false;
+            }
+        }
+        waited_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+        if (o.max_wait_s && static_cast<uint64_t>(waited_ms) >= o.max_wait_s * 1000) {
+            if (in_line) ReleaseMutex(line);
+            CloseHandle(line);
+            close_slots(-1);
             if (o.or_skip) {
-                std::cerr << "[bosun] waited " << waited << " s, not started (" << (std::strcmp(why, "memory") == 0 ? "memory" : "the place is held") << ")\n";
+                std::cerr << "[bosun] waited " << waited_ms / 1000 << " s, not started (" << (std::strcmp(why, "memory") == 0 ? "memory" : "the place is held") << ")\n";
                 return {nullptr, -1, true};
             }
-            std::cerr << "[bosun] waited " << waited << " s, starting anyway without a slot\n";
+            std::cerr << "[bosun] waited " << waited_ms / 1000 << " s, starting anyway without a slot\n";
             return {};
         }
         if (!announced) {
