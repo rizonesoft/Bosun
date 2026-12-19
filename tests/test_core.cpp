@@ -849,11 +849,11 @@ static void status_mod() {
         "{\"schema_version\":1,\"side\":\"wsl\",\"distro\":null,\"at\":\"2026-12-19T01:44:05Z\",\"instances\":["
         "{\"kind\":\"claude\",\"pid\":5,\"private_mb\":150},{\"kind\":\"job\",\"pid\":760082,\"private_mb\":282,\"command\":\"x\"},"
         "{\"kind\":\"job\",\"pid\":9,\"private_mb\":null},{\"kind\":\"job\",\"pid\":-1,\"private_mb\":3},[1]]}");
-    CHECK(g && g->at == "2026-12-19T01:44:05Z" && !g->distro && g->job_mb.size() == 2);
-    CHECK(g && g->job_mb.at(760082) == std::optional<int64_t>(282) && !g->job_mb.at(9));
+    CHECK(g && g->at == "2026-12-19T01:44:05Z" && !g->distro && g->jobs.size() == 2);
+    CHECK(g && g->jobs.at(760082).mb == std::optional<int64_t>(282) && g->jobs.at(760082).command == "x" && !g->jobs.at(9).mb);
     CHECK(!dm::parse_guest_jobs("{\"at\":\"2026-12-19T01:44:05Z\",\"instances\":[") && !dm::parse_guest_jobs("{\"instances\":[]}"));
     auto named = dm::parse_guest_jobs("{\"distro\":\"Ubuntu\",\"at\":\"2026-12-19T01:44:05Z\",\"instances\":[]}");
-    CHECK(named && named->distro == std::optional<std::string>("Ubuntu") && named->job_mb.empty());
+    CHECK(named && named->distro == std::optional<std::string>("Ubuntu") && named->jobs.empty());
 
     // The memory snapshot.
     auto snap = dm::parse_guest_snapshot("{\"schema_version\":1,\"side\":\"wsl\",\"at\":\"2026-12-19T01:44:05Z\",\"memory\":{\"available_mb\":11572,\"total_mb\":20004,\"swap_used_mb\":2905},\"repos\":[]}");
@@ -861,19 +861,22 @@ static void status_mod() {
     CHECK(!dm::parse_guest_snapshot("{\"at\":\"2026-12-19T01:44:05Z\",\"memory\":{\"available_mb\":-1,\"total_mb\":2}}"));
     CHECK(!dm::parse_guest_snapshot("{\"at\":\"yesterday\",\"memory\":{\"available_mb\":1,\"total_mb\":2}}"));
 
-    // A WSL holder's memory: its own distro's report first, else the default distro's; none without a guest pid.
+    // A WSL holder's memory: its own distro's report first, else an unnamed report's row running the same command;
+    // another distro's process with the same pid is never taken for it; none without a guest pid.
     dm::SlotRecord wh = r;
     wh.kind = "holder";
     wh.pid = 50;  // its own process, so it doesn't supersede the waiter r below
     wh.slot = 1;
     wh.guest_pid = 760082;
     wh.guest_distro = "Ubuntu";
-    dm::GuestJobs other{"t", std::string("Debian"), {{760082, 1}}};
-    dm::GuestJobs def{"t", std::nullopt, {{760082, 282}}};
-    dm::GuestJobs own{"t", std::string("Ubuntu"), {{760082, 300}}};
+    dm::GuestJobs other{"t", std::string("Debian"), {{760082, {1, wh.command}}}};
+    dm::GuestJobs def{"t", std::nullopt, {{760082, {282, wh.command}}}};
+    dm::GuestJobs own{"t", std::string("Ubuntu"), {{760082, {300, "anything"}}}};
+    dm::GuestJobs stranger{"t", std::nullopt, {{760082, {999, "node server.js"}}}};
     CHECK(dm::guest_job_mb(wh, {other, def}) == std::optional<int64_t>(282));
     CHECK(dm::guest_job_mb(wh, {def, own, other}) == std::optional<int64_t>(300));
     CHECK(!dm::guest_job_mb(wh, {other}));
+    CHECK(!dm::guest_job_mb(wh, {other, stranger}));  // same pid in an unnamed report, another command: not this job
     dm::SlotRecord nopid = wh;
     nopid.guest_pid.reset();
     CHECK(!dm::guest_job_mb(nopid, {def}));

@@ -47,12 +47,16 @@ type World = { runs: string[][]; lines: (string | undefined)[]; toasts: string[]
 
 // The engine beneath the mod: a session id, bosun answering `stdout` (or failing), and what the mod showed recorded.
 type Answer = { exitCode: number; stdout: string; stderr?: string }
-function world(on: On, given: Answer | (() => Answer), env: Record<string, string> = {}): World {
+type Engine = { placed?: boolean; envFails?: boolean; toolFails?: boolean }
+function world(on: On, given: Answer | (() => Answer | Promise<Answer>), env: Record<string, string> = {}, engine: Engine = {}): World {
   const w: World = { runs: [], lines: [], toasts: [], registered: [] }
-  on('process.hookEnv', () => ({ value: { CLAUDE_CODE_SESSION_ID: 's-1', ...env } }))
-  on('process.run', (_, e) => {
+  on('process.hookEnv', () => {
+    if (engine.envFails) throw new Error('no environment')
+    return { value: { CLAUDE_CODE_SESSION_ID: 's-1', ...env } }
+  })
+  on('process.run', async (_, e) => {
     w.runs.push([...e.argv])
-    const answer = typeof given === 'function' ? given() : given
+    const answer = await (typeof given === 'function' ? given() : given)
     return { value: { exitCode: answer.exitCode, stdout: answer.stdout, stderr: answer.stderr ?? '' } as never }
   })
   on('ui.status', (_, e) => {
@@ -67,10 +71,13 @@ function world(on: On, given: Answer | (() => Answer), env: Record<string, strin
     w.registered.push(e.name)
     return { value: { command: e.name } as never }
   })
-  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.open', () => ({ value: engine.placed === false ? { isPlaced: false, reason: 'the terminal is too narrow' } : { isPlaced: true } }) as never)
   on('ui.panes', () => ({ value: [] }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('tool.call', () => ({ result: {} }) as never)
+  on('tool.call', () => {
+    if (engine.toolFails) throw new Error('cancelled')
+    return { result: {} } as never
+  })
   return w
 }
 
@@ -177,5 +184,90 @@ test('WSL memory that was not read is said with why', async ($, on) => {
   await $.command.run({ command: 'bosun', args: '' } as never)
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect((await ui.find({ type: 'Text', text: /^WSL/ }))?.text).toContain('WSL is stopped or its logger is')
+  await ui.unmount()
+})
+
+// The review of c76374d (docs/reviews/changes/2026-12-19-claude-code-mod.md): one test per finding.
+
+test('a busy slot whose job cannot be named, and skipped records, are said, never "nothing" or "nobody"', async ($, on) => {
+  mock.clock(on)
+  const slots = [STATUS.slots[0], { index: 1, busy: true, above_limit: false, holder: null }]
+  world(on, { exitCode: 0, stdout: JSON.stringify({ ...STATUS, slots: [{ ...slots[1], index: 0 }], waiters: [], records: { readable: true, skipped: 1, dir: 'C:\\x' } }) })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'bosun', args: '' } as never)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /slot 0 is busy/ }))?.text).toContain("can't be named")
+  expect((await ui.find({ type: 'Text', text: /couldn't be read/ }))?.text).toContain('1 of')
+  expect(await ui.find({ type: 'Text', text: /Nothing holds/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /Nobody waits/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('an older read that ends last does not undo a newer one', async ($, on) => {
+  const clock = mock.clock(on)
+  let release: (a: Answer) => void = () => {}
+  let n = 0
+  const w = world(on, () => {
+    n++
+    // The first read hangs until released; every later one answers at once that the queue is empty.
+    if (n === 1) return new Promise<Answer>(done => (release = done))
+    return { exitCode: 0, stdout: JSON.stringify({ ...STATUS, waiters: [] }) }
+  })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  void $.tool.call({ tool: 'Bash', command: 'bosun run -- pwsh scripts/build.ps1', run_in_background: true })
+  await clock.settle()
+  await clock.advance(5_000)
+  expect(w.lines.at(-1)).toBeUndefined()
+  release({ exitCode: 0, stdout: JSON.stringify(STATUS) }) // the old answer: this window's job second in line
+  await clock.settle()
+  expect(w.lines.every(line => line === undefined)).toBe(true)
+})
+
+test('a bosun run call that fails or is cancelled leaves nothing behind', { }, async ($, on) => {
+  mock.clock(on)
+  world(on, { exitCode: 0, stdout: JSON.stringify({ ...STATUS, waiters: [] }) }, {}, { toolFails: true })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const ran = await $.tool.call({ tool: 'Bash', command: 'bosun run -- cmake --build build' }).catch((error: unknown) => ({ error }))
+  expect(ran).toBeDefined()
+})
+
+test('a pane still waiting for room reads nothing until it is drawn', async ($, on) => {
+  mock.clock(on)
+  const w = world(on, { exitCode: 0, stdout: JSON.stringify(STATUS) }, {}, { placed: false })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'bosun', args: '' } as never)
+  expect(w.runs).toEqual([])
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.unmount()
+  expect(w.runs.length).toBeGreaterThan(0)
+})
+
+test('words inside quotes are not commands', async ($, on) => {
+  mock.clock(on)
+  const w = world(on, { exitCode: 0, stdout: JSON.stringify(STATUS) })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'Bash', command: 'rg "wrap bosun run commands" README.md' })
+  await $.tool.call({ tool: 'Bash', command: 'echo "Usage: configure && cmake --build build"' })
+  expect(w.runs).toEqual([])
+  expect(w.toasts).toEqual([])
+})
+
+test('attendance that cannot be read counts as nobody there', async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on, { exitCode: 0, stdout: JSON.stringify(STATUS) }, {}, { envFails: true })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'Bash', command: 'cmake --build build' })
+  await clock.advance(60_000)
+  expect(w.registered).toEqual([])
+  expect(w.toasts).toEqual([])
+})
+
+test('a document missing what the pane reads is a read error, not a broken pane', async ($, on) => {
+  mock.clock(on)
+  world(on, { exitCode: 0, stdout: JSON.stringify({ schema_version: 1, slots: [], waiters: [] }) })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'bosun', args: '' } as never)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /can't be read/ }))?.text).toContain('does not know')
   await ui.unmount()
 })

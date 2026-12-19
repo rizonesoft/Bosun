@@ -37,23 +37,29 @@ export const HEAVY_DEFAULT = [
   'python -m pytest',
 ]
 
-// The first heavy command a shell line starts, looking at each part of it (`a && b`, `a; b`, `a | b`) with leading
-// variable assignments left out. Never throws: a line it can't read gives nothing.
+// The commands a shell line starts: each part of it (`a && b`, `a; b`, `a | b`), its quoted text emptied first so words
+// inside quotes (`rg "bosun run"`, `echo "x && cmake --build"`) never count, and leading variable assignments left out.
+export function commandsIn(line: string): string[] {
+  const bare = line.replace(/"(?:\\.|[^"\\])*"|'[^']*'/g, '""')
+  return bare
+    .split(/&&|\|\||;|\||\n/)
+    .map(part => part.trim().replace(/^(\w+=\S*\s+)+/, '').replace(/\s+/g, ' '))
+    .filter(Boolean)
+}
+
+// The first command of the line that the person's list calls a full build or test suite; a part run through bosun
+// starts with bosun, so it never matches.
 export function heavyIn(line: string, heavy: readonly string[]): string | undefined {
-  const parts = line.split(/&&|\|\||;|\||\n/)
-  for (const raw of parts) {
-    const words = raw.trim().replace(/^(\w+=("[^"]*"|'[^']*'|\S*)\s+)+/, '').replace(/\s+/g, ' ')
-    if (!words) continue  // a part through bosun starts with bosun, so it never matches
+  for (const words of commandsIn(line))
     for (const start of heavy) {
       const want = start.trim().replace(/\s+/g, ' ')
       if (want && (words === want || words.startsWith(`${want} `))) return want
     }
-  }
   return undefined
 }
 
-// Whether a shell line runs a job through the queue, so this window may now have a job waiting or running.
-export const queues = (line: string) => /(^|[\s;&|(])bosun(\.exe)?\s+run(\s|$)/.test(line)
+// Whether a shell line starts a job through the queue, so this window may now have a job waiting or running.
+export const queues = (line: string) => commandsIn(line).some(words => /^(\S*[\\/])?bosun(\.exe)? run( |$)/.test(words))
 
 const minutes = (s: number | null | undefined) => {
   if (s == null) return '?'
@@ -95,35 +101,56 @@ const run = {
   inFlight: 0, // this window's `bosun run` calls the tool is still running
   ownJob: false, // the last read showed a job of this window
   timer: undefined as Timer | undefined,
+  asked: 0, // reads started; a read that ends after a later one started is dropped, so an old answer never lands last
+}
+
+// What the pane and the status line read of a document, checked before it is kept: anything else is a read error.
+function readable(s: unknown): s is BosunStatus {
+  const d = s as BosunStatus
+  const job = (j: unknown) => typeof j === 'object' && j !== null && typeof (j as { command?: unknown }).command === 'string'
+  return (
+    typeof d === 'object' && d !== null && d.schema_version === 1 && typeof d.at === 'string' &&
+    Array.isArray(d.slots) && d.slots.every(slot => typeof slot === 'object' && slot !== null && (slot.holder === null || job(slot.holder))) &&
+    Array.isArray(d.waiters) && d.waiters.every(job) &&
+    typeof d.memory === 'object' && d.memory !== null &&
+    typeof d.records === 'object' && d.records !== null && typeof d.records.readable === 'boolean' && typeof d.records.skipped === 'number'
+  )
 }
 
 const needed = () => run.attended && (run.paneUp || run.inFlight > 0 || run.ownJob)
 
 async function look($: EngineInterface) {
-  // Never rejects: a read that fails is said in the pane, and one cut off with the window is dropped.
-  await read1($).catch(() => {})
+  // Never rejects: a read that fails is said in the pane, and one cut off with the window is dropped. Only the latest
+  // read decides whether reading goes on, so an older one that ends first never stops what a newer one needs.
+  const latest = await read1($).catch(() => false)
+  if (!latest) return
   if (!needed()) stop($)
+  else if (!run.timer) run.timer = $.clock.every(EVERY, () => void look($))
 }
 
-async function read1($: EngineInterface) {
+// Reads the queue once; true when this read is still the latest one started, whatever it found.
+async function read1($: EngineInterface): Promise<boolean> {
+  const asked = ++run.asked
   try {
     // The session's own variables, CLAUDE_CODE_SESSION_ID among them, so bosun marks this window's jobs.
     const env = await $.process.hookEnv()
     const ran = await $.process.run(['bosun', 'status', '--json'], { env, timeoutMs: READ_FOR })
+    if (asked !== run.asked) return false
     if (ran.exitCode !== 0) throw new Error(ran.stderr.trim().slice(0, 200) || `bosun status exited ${ran.exitCode}`)
-    const now = JSON.parse(ran.stdout) as BosunStatus
-    if (now.schema_version !== 1 || !Array.isArray(now.slots) || !Array.isArray(now.waiters))
-      throw new Error('bosun status printed a document this mod does not know')
+    const now: unknown = JSON.parse(ran.stdout)
+    if (!readable(now)) throw new Error('bosun status printed a document this mod does not know')
     await update($, status, () => now)
     await update($, trouble, () => '')
     run.ownJob = holders(now).some(h => h.mine) || now.waiters.some(w => w.mine)
     $.ui.status(lineFor(now))
   } catch (error) {
+    if (asked !== run.asked) return false
     // Never "all clear": the pane says the queue can't be read, and the status line says so while a job is ours.
     const why = String(error instanceof Error ? error.message : error).slice(0, 300)
     await update($, trouble, () => `The queue can't be read: ${why}`)
     $.ui.status(run.inFlight > 0 || run.ownJob ? "bosun: the queue can't be read" : undefined)
   }
+  return true
 }
 
 // Starts the reads when one is needed and none runs; resolves once the first has landed.
@@ -144,8 +171,9 @@ export const register: Register = (on, options) => {
   on('session.start', async ($, e, next) => {
     const started = await next(e)
     // A person's window only: not `claude -p`, an SDK host, or a run that says nobody attends it.
-    const env = await $.process.hookEnv().catch(() => ({}) as Record<string, string>)
-    if (!e.isInteractive || e.surface === null || env.CLAUDE_CODE_SESSION_ATTENDED === '0') return started
+    // Attendance that can't be read counts as nobody there.
+    const env = await $.process.hookEnv().catch(() => undefined)
+    if (!e.isInteractive || e.surface === null || !env || env?.CLAUDE_CODE_SESSION_ATTENDED === '0') return started
     run.attended = true
     await $.command.register({ name: 'bosun', description: "Show the Bosun build queue: what runs, what waits, free memory" })
     // A reload keeps a pane the person had open: the engine's record says so.
@@ -172,10 +200,12 @@ export const register: Register = (on, options) => {
       run.inFlight++
       void start($)
       const done = next(e)
-      void done.finally(() => {
+      // Settled either way, and handled: a call that fails or is cancelled leaves no rejection behind.
+      const settled = () => {
         run.inFlight--
         void look($)
-      })
+      }
+      void done.then(settled, settled)
       return done
     })
     return started
@@ -183,7 +213,8 @@ export const register: Register = (on, options) => {
 
   on('command.run', { command: 'bosun' }, async $ => {
     const opened = await $.ui.open({ id: PANE, title: 'Bosun queue' })
-    run.paneUp = true
+    // A pane still waiting for room reads nothing: its first drawing starts the reads (ui.render below).
+    run.paneUp = opened.isPlaced
     await start($)
     return { text: opened.isPlaced ? 'Bosun pane opened.' : `Bosun pane waits for room: ${opened.reason}` }
   })
@@ -198,6 +229,11 @@ export const register: Register = (on, options) => {
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Text, Button } = $.ui.resolve(e)
+    // Drawn means open: a pane placed later than its /bosun (no room then) starts its reads here.
+    if (run.attended && !run.paneUp) {
+      run.paneUp = true
+      void start($)
+    }
     const now = await read($, status)
     const bad = await read($, trouble)
     if (!now)
@@ -209,6 +245,10 @@ export const register: Register = (on, options) => {
     const held = holders(now)
     const free = now.slots.filter(slot => slot.busy === false && !slot.above_limit).length
     const unknown = now.slots.filter(slot => slot.busy === null).length
+    // A busy slot with no holder named: its job's record couldn't be read, so it is said, never left out.
+    const unnamed = now.slots.filter(slot => slot.busy === true && !slot.holder)
+    // Only a complete reading of the records may say nobody holds or waits.
+    const whole = now.records.readable && now.records.skipped === 0
     const sideColor = (available: number | null | undefined, floor: number) =>
       available == null ? 'warning' : available < floor ? 'error' : 'success'
     const job = (j: BosunHolder | BosunWaiter, tail: string) => (
@@ -226,13 +266,19 @@ export const register: Register = (on, options) => {
       <Box flexDirection="column" gap={1}>
         {bad !== '' && <Text color="error">{bad}</Text>}
         {!now.records.readable && <Text color="error">The queue's records can't be read ({now.records.dir}), so who holds and waits can't be named.</Text>}
+        {now.records.readable && now.records.skipped > 0 && (
+          <Text color="warning">{String(now.records.skipped)} of the queue's records couldn't be read, so a job may be missing below.</Text>
+        )}
         <Box flexDirection="column">
           <Text bold>
             Running ({String(held.length)} of {String(now.slots.filter(slot => !slot.above_limit).length)} slots
             {free ? `, ${free} free` : ''}
             {unknown ? `, ${unknown} can't be told` : ''})
           </Text>
-          {held.length === 0 && <Text dimColor>  Nothing holds a slot.</Text>}
+          {held.length === 0 && unnamed.length === 0 && whole && <Text dimColor>  Nothing holds a slot.</Text>}
+          {unnamed.map(slot => (
+            <Text color="warning">  slot {String(slot.index)} is busy; its job can't be named</Text>
+          ))}
           {held.map(h =>
             job(
               h,
@@ -242,7 +288,7 @@ export const register: Register = (on, options) => {
         </Box>
         <Box flexDirection="column">
           <Text bold color={now.waiters.length ? 'warning' : undefined}>Waiting ({String(now.waiters.length)})</Text>
-          {now.waiters.length === 0 && <Text dimColor>  Nobody waits.</Text>}
+          {now.waiters.length === 0 && whole && <Text dimColor>  Nobody waits.</Text>}
           {now.waiters.map((w, n) =>
             job(w, `${ordinal(w.place ?? n + 1)}, ${w.waiting_for === 'memory' ? 'for memory' : 'for a slot'} ${minutes(w.waited_s)}`),
           )}

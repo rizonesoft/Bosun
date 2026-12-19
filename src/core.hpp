@@ -1058,10 +1058,15 @@ inline std::optional<std::vector<std::string>> split_json_list(const std::string
 // A WSL distro's own report of its jobs, `instances-wsl-<distro>.json`, which its logger writes into the Windows log
 // folder every sample (D03 T02 §1): when it was written, which distro (null: the default one) and each job's memory by
 // its Linux pid. Rows of other kinds, and rows it can't read, are left out; a document it can't read is nothing.
+struct GuestJob {
+    std::optional<int64_t> mb;
+    std::string command;  // as the report gives it, so a row is matched to a holder by more than a pid
+};
+
 struct GuestJobs {
     std::string at;
     std::optional<std::string> distro;
-    std::map<int64_t, std::optional<int64_t>> job_mb;
+    std::map<int64_t, GuestJob> jobs;
 };
 
 inline std::optional<GuestJobs> parse_guest_jobs(const std::string& text) {
@@ -1080,12 +1085,12 @@ inline std::optional<GuestJobs> parse_guest_jobs(const std::string& text) {
     for (const auto& row : *rows) {
         auto obj = parse_flat_object(row, false, true);
         if (!obj) continue;
-        auto kind = obj->find("kind"), pid = obj->find("pid"), mb = obj->find("private_mb");
+        auto kind = obj->find("kind"), pid = obj->find("pid"), mb = obj->find("private_mb"), command = obj->find("command");
         if (kind == obj->end() || kind->second.kind != FlatValue::String || kind->second.text != "job") continue;
         if (pid == obj->end() || pid->second.kind != FlatValue::Integer || pid->second.negative || pid->second.magnitude == 0) continue;
         std::optional<int64_t> value;
         if (mb != obj->end() && mb->second.kind == FlatValue::Integer && !mb->second.negative) value = mb->second.number;
-        g.job_mb[pid->second.number] = value;
+        g.jobs[pid->second.number] = GuestJob{value, command != obj->end() && command->second.kind == FlatValue::String ? command->second.text : std::string{}};
     }
     return g;
 }
@@ -1138,7 +1143,8 @@ struct StatusInput {
 };
 
 // A WSL holder's memory: its job's row in the report of its own distro (a pid is unique only within one), else in the
-// default distro's report when no report names its distro. Null when no fresh report has its pid.
+// report of a distro that didn't name itself (its logger's service may not know the name), and then only a row running
+// the holder's own command, so another distro's process with the same pid is never taken for it. Null otherwise.
 inline std::optional<int64_t> guest_job_mb(const SlotRecord& r, const std::vector<GuestJobs>& reports) {
     if (!r.guest_pid) return std::nullopt;
     const GuestJobs* own = nullptr;
@@ -1149,8 +1155,10 @@ inline std::optional<int64_t> guest_job_mb(const SlotRecord& r, const std::vecto
     }
     const GuestJobs* use = own ? own : fallback;
     if (!use) return std::nullopt;
-    auto it = use->job_mb.find(*r.guest_pid);
-    return it == use->job_mb.end() ? std::nullopt : it->second;
+    auto it = use->jobs.find(*r.guest_pid);
+    if (it == use->jobs.end()) return std::nullopt;
+    if (!own && it->second.command != r.command) return std::nullopt;
+    return it->second.mb;
 }
 
 // How many slots status probes (D03 T02 §3): the configured count, or one past the highest slot a live or unknown holder

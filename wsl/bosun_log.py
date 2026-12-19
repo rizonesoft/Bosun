@@ -683,7 +683,10 @@ def instances(proc="/proc", home=None, now=None, distro=None, ticks=None, mounti
     drives, drives_why = drive_mounts(mountinfo)
     if drives_why:
         problems.append({"source": "automount", "why": drives_why})
-    return {"schema_version": 1, "side": "wsl", "distro": distro if distro is not None else os.environ.get("WSL_DISTRO_NAME"),
+    # The installer's name (BOSUN_DISTRO in the unit) first, as the throttle takes it: a systemd user service is not given
+    # WSL_DISTRO_NAME, so a report read that alone named no distro and went to instances-wsl-default.json (2026-12-19).
+    named = distro if distro is not None else (os.environ.get("BOSUN_DISTRO") or os.environ.get("WSL_DISTRO_NAME"))
+    return {"schema_version": 1, "side": "wsl", "distro": named,
             "at": datetime.datetime.fromtimestamp(now, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "instances": rows, "unreadable": unreadable, "problems": problems, "drives": drives}
 

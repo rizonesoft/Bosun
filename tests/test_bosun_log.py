@@ -441,6 +441,10 @@ class Instances(unittest.TestCase):
     def scan(self, now=1700001000.0):
         return dl.instances(proc=self.proc, home=self.home, now=now, distro="Ubuntu", ticks=100)
 
+    def unnamed_scan(self):
+        # As the service scans: no distro given, so the report names the one its environment says.
+        return dl.instances(proc=self.proc, home=self.home, now=1700001000.0, ticks=100)
+
     def rows(self, doc):
         return {r["pid"]: r for r in doc["instances"]}
 
@@ -689,6 +693,17 @@ class Instances(unittest.TestCase):
         with open(os.path.join(logs, "instances-wsl-Ubuntu.json"), encoding="utf-8") as f:
             doc = json.load(f)
         self.assertEqual((doc["distro"], doc["instances"][0]["pid"]), ("Ubuntu", 10))
+
+    def test_the_report_names_its_distro_as_the_installer_gave_it(self):
+        # 2026-12-19: the service has BOSUN_DISTRO from its unit and no WSL_DISTRO_NAME, and the report named no distro.
+        self.process(10, "claude", 0, 1024, 5000, cwd=self.repo)
+        environ = {k: v for k, v in os.environ.items() if k not in ("WSL_DISTRO_NAME", "BOSUN_DISTRO")}
+        with unittest.mock.patch.dict(os.environ, {**environ, "BOSUN_DISTRO": "Ubuntu"}, clear=True):
+            self.assertEqual(self.unnamed_scan()["distro"], "Ubuntu")
+        with unittest.mock.patch.dict(os.environ, {**environ, "BOSUN_DISTRO": "Installed", "WSL_DISTRO_NAME": "FromWsl"}, clear=True):
+            self.assertEqual(self.unnamed_scan()["distro"], "Installed")
+        with unittest.mock.patch.dict(os.environ, {**environ, "WSL_DISTRO_NAME": "FromWsl"}, clear=True):
+            self.assertEqual(self.unnamed_scan()["distro"], "FromWsl")
 
     def test_a_process_that_cant_be_read_is_said_never_an_empty_scan(self):
         # Completion review: a denied /proc read was taken for a process that went, so a scan of nothing looked clean.
