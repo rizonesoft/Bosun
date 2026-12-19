@@ -1,0 +1,16 @@
+{
+  "name": "bosun",
+  "version": "0.1.0",
+  "description": "The Bosun build queue at a glance: this window's place in line, what holds the slots, and free memory on Windows and WSL.",
+  "author": { "name": "Derick Payne" },
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "heavy_commands": {
+      "type": "string",
+      "multiple": true,
+      "title": "Full builds and test suites",
+      "description": "How the commands start that should run through bosun run; one that starts without it gets a notice, never a block.",
+      "default": ["cmake --build", "ctest", "msbuild", "dotnet build", "dotnet test", "pwsh scripts/check-all.ps1", "pwsh scripts/build.ps1", "cargo build", "cargo test", "npm test", "npm run build", "pytest", "python -m pytest"]
+    }
+  }
+}

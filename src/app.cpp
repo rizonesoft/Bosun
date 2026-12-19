@@ -369,6 +369,9 @@ class Records {
         base_.session = own_session();
         base_.ns = narrow(o.ns);
         base_.guest_pid = o.guest_pid;
+        // The Claude Code window that started the job (the mod finds its own job by it); the WSL shim passes it on.
+        std::string agent = narrow(env(L"CLAUDE_CODE_SESSION_ID"));
+        if (dm::agent_session_ok(agent)) base_.agent_session = agent;
         if (!o.guest_distro.empty()) base_.guest_distro = narrow(o.guest_distro);
         min_avail_mb_ = o.min_avail_mb;
         max_wait_s_ = o.max_wait_s;
@@ -846,6 +849,8 @@ int cmd_acquire(const Options& o) {
     return 0;
 }
 
+void fill_status_extras(dm::StatusInput& in, const Options& o);
+
 int cmd_status(const Options& o) {
     // Stale waiters go; holders' records are only ever their holders' to change. A folder that can't be read is said,
     // never shown as an empty queue.
@@ -901,6 +906,7 @@ int cmd_status(const Options& o) {
         if (o.guest_avail_mb) in.guest = dm::GuestFigures{*o.guest_avail_mb, *o.guest_total_mb, o.min_guest_mb.value_or(0)};
         in.windows_logger = logger_says;
         if (!o.wsl_logger.empty()) in.wsl_logger = o.wsl_logger == L"running" ? "running" : o.wsl_logger == L"stopped" ? "not running" : "unknown";
+        fill_status_extras(in, o);
         std::cout << dm::status_json(in) << "\n";
         return 0;
     }
@@ -1518,6 +1524,79 @@ std::optional<std::string> utc_of_filetime(uint64_t value) {
     char buf[32];
     std::snprintf(buf, sizeof(buf), "%04u-%02u-%02uT%02u:%02u:%02uZ", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
     return std::string(buf);
+}
+
+std::optional<std::string> read_small(const fs::path& path, std::string& why, bool& gone, size_t most);
+
+// What status --json adds for the Claude Code mod (2026-12-19): which jobs the asking Claude Code session started, each
+// holder's memory, and WSL's memory when Windows asks. Every figure is read, never guessed: what can't be read is null,
+// and WSL's absence is said in guest_why. WSL is never asked through wsl.exe, which would start a stopped distro: its
+// logger's own files in the log folder are read, and only while fresh (three of its 30 s samples).
+void fill_status_extras(dm::StatusInput& in, const Options& o) {
+    std::wstring id = env(L"CLAUDE_CODE_SESSION_ID");
+    if (!id.empty() && dm::agent_session_ok(narrow(id))) in.agent_session = narrow(id);
+
+    std::set<int64_t> windows_holders;
+    for (const auto& s : in.records)
+        if (s.record.kind == "holder" && s.record.side == "windows" && s.state != dm::RecordState::Stale) windows_holders.insert(s.record.pid);
+    if (!windows_holders.empty()) {
+        bool listed = false;
+        auto procs = snapshot_processes(&listed);
+        if (listed) {
+            std::vector<dm::ProcInfo> infos;
+            infos.reserve(procs.size());
+            for (const auto& p : procs) {
+                dm::ProcInfo info;
+                info.pid = static_cast<int64_t>(p.pid);
+                info.ppid = static_cast<int64_t>(p.ppid);
+                info.name = p.name;
+                info.private_kb = static_cast<int64_t>(p.private_bytes / 1024);
+                infos.push_back(std::move(info));
+            }
+            in.windows_job_mb = dm::owned_memory(infos, dm::parents_of(infos), windows_holders);
+        }
+    }
+
+    const int64_t fresh_s = 90;
+    auto now = dm::utc_seconds(in.at);
+    auto is_fresh = [&](const std::string& at) {
+        auto then = dm::utc_seconds(at);
+        return now && then && *now - *then <= fresh_s && *then - *now <= fresh_s;
+    };
+    fs::path logs = log_dir();
+    std::string why;
+    bool gone = false;
+    std::error_code ec;
+    for (fs::directory_iterator it(logs, ec), end; !ec && it != end; it.increment(ec)) {
+        std::wstring name = it->path().filename().wstring();
+        if (name.rfind(L"instances-wsl-", 0) != 0 || it->path().extension() != L".json") continue;
+        auto text = read_small(it->path(), why, gone, 4 * 1024 * 1024);
+        if (!text) continue;
+        auto report = dm::parse_guest_jobs(*text);
+        if (report && is_fresh(report->at)) in.guest_jobs.push_back(std::move(*report));
+    }
+
+    if (in.guest) {
+        in.guest_source = "shim";
+        return;
+    }
+    fs::path snapshot = logs / L"current-wsl.json";
+    auto text = read_small(snapshot, why, gone, 1024 * 1024);
+    if (!text) {
+        in.guest_why = gone ? "WSL's logger has written no snapshot to " + narrow(logs.wstring()) + " (wsl/install.sh sets it up)" : why;
+        return;
+    }
+    auto snap = dm::parse_guest_snapshot(*text);
+    if (!snap) {
+        in.guest_why = narrow(snapshot.wstring()) + " is not a snapshot";
+        return;
+    }
+    if (!is_fresh(snap->at)) {
+        in.guest_why = "WSL's last snapshot is from " + snap->at + ", so WSL is stopped or its logger is";
+        return;
+    }
+    in.guest = dm::GuestFigures{snap->available_mb, snap->total_mb, o.min_guest_mb.value_or(0)};
+    in.guest_source = "snapshot";
 }
 
 // A small file's text, or nothing with why. A file that went while it was read is `gone`, not a fault.

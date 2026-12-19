@@ -13,6 +13,8 @@ Notable changes to Bosun are recorded here. The format follows [Keep a Changelog
 - `bosun run` write budget: a job and everything it starts may write at most 100 GB (`--max-write-gb`, `BOSUN_MAX_WRITE_GB`), and one over it is stopped with exit 74. In WSL a job runs in its own systemd scope, so what it leaves behind ends with it.
 - `bin/`, holding only the shipped tools after a Release build.
 - CI for the build, the tests and the TODO graph.
+- `bosun status --json` gives each job's memory (`memory_mb`) and each waiting job's `place`, and marks the jobs the asking Claude Code window started (`mine`, from `CLAUDE_CODE_SESSION_ID` kept in the job's record). From Windows it reads WSL's memory from the WSL logger's fresh snapshot (`guest.source`), and says why in `guest_why` when there is none.
+- The Claude Code mod (`mods/bosun`): a status line with this window's place in line, a `/bosun` pane with the queue and free memory, and a notice when a full build starts without `bosun run`.
 - The Bosun Panel design, interface spec, mockup and implementation plan.
 
 ### Changed

@@ -11,6 +11,11 @@ explicit_exe="${BOSUN_EXE:-}"
 [ -r "$HOME/.config/bosun/env" ] && . "$HOME/.config/bosun/env"
 EXE="${explicit_exe:-${BOSUN_EXE:-bosun.exe}}"
 export BOSUN_EXE="$EXE"  # A nested shim must use the same executable.
+# The Claude Code window a job comes from reaches bosun.exe, which keeps it in the job's record and marks that window's
+# own jobs in status (the Claude Code mod); a Linux variable crosses to a Windows process only through WSLENV.
+if [ -n "${CLAUDE_CODE_SESSION_ID:-}" ]; then
+  case ":${WSLENV:-}:" in *:CLAUDE_CODE_SESSION_ID:*) ;; *) export WSLENV="${WSLENV:+$WSLENV:}CLAUDE_CODE_SESSION_ID" ;; esac
+fi
 MAX_WRITE_GB="${BOSUN_MAX_WRITE_GB:-100}"
 
 guest_avail_mb() { awk '/^MemAvailable:/ {print int($2/1024)}' /proc/meminfo; }

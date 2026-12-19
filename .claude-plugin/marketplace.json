@@ -1,0 +1,12 @@
+{
+  "name": "bosun",
+  "description": "Bosun's Claude Code mod: the build queue at a glance.",
+  "owner": { "name": "Derick Payne" },
+  "plugins": [
+    {
+      "name": "bosun",
+      "source": "./mods/bosun",
+      "description": "The Bosun build queue at a glance in Claude Code: this window's place in line, what holds the slots, and free memory on Windows and WSL."
+    }
+  ]
+}

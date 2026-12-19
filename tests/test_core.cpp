@@ -811,6 +811,118 @@ static void status_json() {
     }
 }
 
+// What status --json adds for the Claude Code mod (2026-12-19): the window's own jobs, each holder's memory, each
+// waiter's place, WSL's memory from its logger's snapshot, and the readers of the logger's files.
+static void status_mod() {
+    // A session id: a record keeps one only when it is well formed, and reads it back.
+    CHECK(dm::agent_session_ok("0f9c2d1e-1234-4abc-9def-0123456789ab"));
+    CHECK(!dm::agent_session_ok("") && !dm::agent_session_ok("a b") && !dm::agent_session_ok("a\"b") && !dm::agent_session_ok(std::string(129, 'a')));
+    dm::SlotRecord r;
+    r.kind = "waiter";
+    r.pid = 40;
+    r.process_start = 4;
+    r.started_at = "2026-12-19T01:00:00Z";
+    r.command = "cmake --build build";
+    r.side = "wsl";
+    r.session = 1;
+    r.ns = "Bosun";
+    r.agent_session = "s-1";
+    auto back = dm::parse_record(dm::record_json(r));
+    CHECK(back && back->agent_session == std::optional<std::string>("s-1"));
+    dm::SlotRecord none = r;
+    none.agent_session.reset();
+    CHECK(dm::record_json(none).find("agent_session") == std::string::npos);
+    CHECK(dm::parse_record(dm::record_json(none)) && !dm::parse_record(dm::record_json(none))->agent_session);
+    std::string bad = dm::record_json(r);
+    bad.replace(bad.find("\"s-1\""), 5, "\"a b\"");
+    CHECK(!dm::parse_record(bad));  // a malformed id refuses the record, as any malformed field does
+
+    // The list splitter: elements whole, brackets and commas inside strings not counted, anything unbalanced refused.
+    auto items = dm::split_json_list(" [ {\"a\":\"x],{\\\"\"} , [1,[2]], \"s,\" , 7 ] ");
+    CHECK(items && items->size() == 4 && (*items)[0] == "{\"a\":\"x],{\\\"\"}" && (*items)[1] == "[1,[2]]" && (*items)[2] == "\"s,\"" && (*items)[3] == "7");
+    CHECK(dm::split_json_list("[]") && dm::split_json_list("[]")->empty());
+    CHECK(!dm::split_json_list("[1,]") && !dm::split_json_list("[1") && !dm::split_json_list("[{]") && !dm::split_json_list("[1] x") && !dm::split_json_list("{}"));
+    CHECK(!dm::split_json_list("[\"open]"));
+
+    // A distro's report: job rows by pid, other kinds and unreadable rows left out, a broken document nothing.
+    auto g = dm::parse_guest_jobs(
+        "{\"schema_version\":1,\"side\":\"wsl\",\"distro\":null,\"at\":\"2026-12-19T01:44:05Z\",\"instances\":["
+        "{\"kind\":\"claude\",\"pid\":5,\"private_mb\":150},{\"kind\":\"job\",\"pid\":760082,\"private_mb\":282,\"command\":\"x\"},"
+        "{\"kind\":\"job\",\"pid\":9,\"private_mb\":null},{\"kind\":\"job\",\"pid\":-1,\"private_mb\":3},[1]]}");
+    CHECK(g && g->at == "2026-12-19T01:44:05Z" && !g->distro && g->job_mb.size() == 2);
+    CHECK(g && g->job_mb.at(760082) == std::optional<int64_t>(282) && !g->job_mb.at(9));
+    CHECK(!dm::parse_guest_jobs("{\"at\":\"2026-12-19T01:44:05Z\",\"instances\":[") && !dm::parse_guest_jobs("{\"instances\":[]}"));
+    auto named = dm::parse_guest_jobs("{\"distro\":\"Ubuntu\",\"at\":\"2026-12-19T01:44:05Z\",\"instances\":[]}");
+    CHECK(named && named->distro == std::optional<std::string>("Ubuntu") && named->job_mb.empty());
+
+    // The memory snapshot.
+    auto snap = dm::parse_guest_snapshot("{\"schema_version\":1,\"side\":\"wsl\",\"at\":\"2026-12-19T01:44:05Z\",\"memory\":{\"available_mb\":11572,\"total_mb\":20004,\"swap_used_mb\":2905},\"repos\":[]}");
+    CHECK(snap && snap->available_mb == 11572 && snap->total_mb == 20004 && snap->at == "2026-12-19T01:44:05Z");
+    CHECK(!dm::parse_guest_snapshot("{\"at\":\"2026-12-19T01:44:05Z\",\"memory\":{\"available_mb\":-1,\"total_mb\":2}}"));
+    CHECK(!dm::parse_guest_snapshot("{\"at\":\"yesterday\",\"memory\":{\"available_mb\":1,\"total_mb\":2}}"));
+
+    // A WSL holder's memory: its own distro's report first, else the default distro's; none without a guest pid.
+    dm::SlotRecord wh = r;
+    wh.kind = "holder";
+    wh.pid = 50;  // its own process, so it doesn't supersede the waiter r below
+    wh.slot = 1;
+    wh.guest_pid = 760082;
+    wh.guest_distro = "Ubuntu";
+    dm::GuestJobs other{"t", std::string("Debian"), {{760082, 1}}};
+    dm::GuestJobs def{"t", std::nullopt, {{760082, 282}}};
+    dm::GuestJobs own{"t", std::string("Ubuntu"), {{760082, 300}}};
+    CHECK(dm::guest_job_mb(wh, {other, def}) == std::optional<int64_t>(282));
+    CHECK(dm::guest_job_mb(wh, {def, own, other}) == std::optional<int64_t>(300));
+    CHECK(!dm::guest_job_mb(wh, {other}));
+    dm::SlotRecord nopid = wh;
+    nopid.guest_pid.reset();
+    CHECK(!dm::guest_job_mb(nopid, {def}));
+
+    // The status document: a Windows holder's memory from its tree, a WSL holder's from the report, the asking window's
+    // own jobs marked, each waiter's place in line, and WSL's memory with where it came from.
+    dm::SlotRecord h0 = r;
+    h0.kind = "holder";
+    h0.pid = 10;
+    h0.side = "windows";
+    h0.slot = 0;
+    h0.agent_session = "other";
+    dm::SlotRecord w1 = r;
+    w1.pid = 41;
+    w1.started_at = "2026-12-19T00:59:00Z";
+    w1.agent_session.reset();
+    dm::StatusInput in;
+    in.ns = "Bosun";
+    in.at = "2026-12-19T01:01:00Z";
+    in.busy = {true, true};
+    in.records = {{h0, dm::RecordState::Live}, {wh, dm::RecordState::Live}, {r, dm::RecordState::Live}, {w1, dm::RecordState::Live}};
+    in.agent_session = "s-1";
+    in.windows_job_mb = {{10, 512}};
+    in.guest_jobs = {def};
+    in.guest = dm::GuestFigures{11572, 20004, 3072};
+    in.guest_source = "snapshot";
+    auto j = json(dm::status_json(in));
+    CHECK(j.has_value());
+    if (!j) return;
+    const Json& s = *j;
+    CHECK(s["slots"].item(0)["holder"]["memory_mb"].n == 512 && !s["slots"].item(0)["holder"]["mine"].b);
+    CHECK(s["slots"].item(0)["holder"]["agent_session"].s == "other");
+    CHECK(s["slots"].item(1)["holder"]["memory_mb"].n == 282 && s["slots"].item(1)["holder"]["mine"].b);
+    CHECK(s["waiters"].items.size() == 2 && s["waiters"].item(0)["pid"].n == 41 && s["waiters"].item(0)["place"].n == 1 && !s["waiters"].item(0)["mine"].b);
+    CHECK(s["waiters"].item(1)["pid"].n == 40 && s["waiters"].item(1)["place"].n == 2 && s["waiters"].item(1)["mine"].b);
+    CHECK(s["guest"]["available_mb"].n == 11572 && s["guest"]["source"].s == "snapshot" && s["guest_why"].kind == Json::Null);
+    // Unread figures are null, never 0; no session asking marks nothing; WSL's absence is said.
+    dm::StatusInput q = in;
+    q.windows_job_mb.clear();
+    q.guest_jobs.clear();
+    q.agent_session.reset();
+    q.guest.reset();
+    q.guest_why = "WSL's last snapshot is from 2026-12-18T01:00:00Z, so WSL is stopped or its logger is";
+    auto k = json(dm::status_json(q));
+    CHECK(k && (*k)["slots"].item(0)["holder"]["memory_mb"].kind == Json::Null && (*k)["slots"].item(1)["holder"]["memory_mb"].kind == Json::Null);
+    CHECK(k && !(*k)["slots"].item(1)["holder"]["mine"].b && !(*k)["waiters"].item(1)["mine"].b);
+    CHECK(k && (*k)["guest"].kind == Json::Null && (*k)["guest_why"].s == q.guest_why);
+}
+
 static void jobs() {
     // A finished job's line round-trips, its command holding quotes and non-ASCII text.
     dm::JobLine j;
@@ -1255,6 +1367,7 @@ static const Group groups[] = {
     {"jobs", jobs, nullptr},
     {"options", options, nullptr},
     {"status_json", status_json, nullptr},
+    {"status_mod", status_mod, nullptr},
     {"report_json", report_json, nullptr},
     {"config", config, nullptr},
     {"instances", instances, nullptr},

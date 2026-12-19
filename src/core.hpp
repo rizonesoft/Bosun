@@ -583,7 +583,19 @@ struct SlotRecord {
     std::optional<int64_t> guest_pid;
     // And its distro (round 1 of D03 T02 §1): a Linux pid is unique only within one distro, so a join needs both.
     std::optional<std::string> guest_distro;
+    // The Claude Code session that started the job (its CLAUDE_CODE_SESSION_ID), so the window that started it can find
+    // its own job in status (the Claude Code mod, 2026-12-19). Optional, written only when the variable holds a
+    // well-formed id; a record without it still reads.
+    std::optional<std::string> agent_session;
 };
+
+// A Claude Code session id as a record keeps it: 1 to 128 letters, digits, '.', '_' and '-' (a UUID today).
+inline bool agent_session_ok(const std::string& id) {
+    if (id.empty() || id.size() > 128) return false;
+    for (unsigned char c : id)
+        if (!std::isalnum(c) && c != '.' && c != '_' && c != '-') return false;
+    return true;
+}
 
 // A WSL distro's name as wsl.exe takes it: letters, digits, '.', '_' and '-', at most 64, so it can name a file too.
 inline bool distro_name_ok(const std::string& name) {
@@ -611,6 +623,7 @@ inline std::string record_fields(const SlotRecord& r) {
     o << ",\"side\":\"" << json_escape(r.side) << "\"";
     if (r.slot) o << ",\"slot\":" << *r.slot;
     o << ",\"session\":" << r.session << ",\"ns\":\"" << json_escape(r.ns) << "\"";
+    if (r.agent_session) o << ",\"agent_session\":\"" << json_escape(*r.agent_session) << "\"";  // absent while unknown
     if (r.kind == "holder") {
         o << ",\"acquired_at\":";
         text(r.acquired_at);
@@ -900,6 +913,11 @@ inline std::optional<SlotRecord> parse_record(const std::string& text) {
         if (guest_distro->second.kind != FlatValue::String || !distro_name_ok(guest_distro->second.text)) return std::nullopt;
         r.guest_distro = guest_distro->second.text;
     }
+    auto agent = obj->find("agent_session");
+    if (agent != obj->end() && agent->second.kind != FlatValue::Null) {
+        if (agent->second.kind != FlatValue::String || !agent_session_ok(agent->second.text)) return std::nullopt;
+        r.agent_session = agent->second.text;
+    }
     if (!opt_stamp("acquired_at", r.acquired_at) || !opt_stamp("command_started_at", r.command_started_at) ||
         !opt_count("min_guest_mb", r.min_guest_mb) || !opt_count("min_avail_mb", r.min_avail_mb) || !opt_count("max_wait_s", r.max_wait_s))
         return std::nullopt;
@@ -988,6 +1006,112 @@ struct GuestFigures {
     uint64_t available_mb = 0, total_mb = 0, min_guest_mb = 0;
 };
 
+// The elements of a JSON list, each as its own text (strings, objects and lists kept whole, brackets inside strings not
+// counted); nothing when the text is not one balanced list. Depth is bounded, so no input recurses or runs away.
+inline std::optional<std::vector<std::string>> split_json_list(const std::string& s) {
+    size_t i = 0;
+    auto ws = [&] { while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r')) ++i; };
+    ws();
+    if (i >= s.size() || s[i] != '[') return std::nullopt;
+    ++i;
+    std::vector<std::string> out;
+    std::vector<char> open;
+    size_t from = std::string::npos;
+    for (; i < s.size(); ++i) {
+        char c = s[i];
+        if (c == '"') {
+            if (from == std::string::npos) from = i;
+            for (++i; i < s.size() && s[i] != '"'; ++i)
+                if (s[i] == '\\') ++i;
+            if (i >= s.size()) return std::nullopt;
+            continue;
+        }
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') continue;
+        if (open.empty() && (c == ',' || c == ']')) {
+            if (from == std::string::npos) {
+                if (c == ']' && out.empty()) break;  // []
+                return std::nullopt;                 // an empty element
+            }
+            size_t end = i;
+            while (end > from && (s[end - 1] == ' ' || s[end - 1] == '\t' || s[end - 1] == '\n' || s[end - 1] == '\r')) --end;
+            out.push_back(s.substr(from, end - from));
+            from = std::string::npos;
+            if (c == ']') break;
+            continue;
+        }
+        if (from == std::string::npos) from = i;
+        if (c == '{' || c == '[') {
+            if (open.size() >= 256) return std::nullopt;
+            open.push_back(c == '{' ? '}' : ']');
+        } else if (c == '}' || c == ']') {
+            if (open.empty() || open.back() != c) return std::nullopt;
+            open.pop_back();
+        }
+    }
+    if (i >= s.size()) return std::nullopt;
+    ++i;
+    ws();
+    if (i != s.size()) return std::nullopt;
+    return out;
+}
+
+// A WSL distro's own report of its jobs, `instances-wsl-<distro>.json`, which its logger writes into the Windows log
+// folder every sample (D03 T02 §1): when it was written, which distro (null: the default one) and each job's memory by
+// its Linux pid. Rows of other kinds, and rows it can't read, are left out; a document it can't read is nothing.
+struct GuestJobs {
+    std::string at;
+    std::optional<std::string> distro;
+    std::map<int64_t, std::optional<int64_t>> job_mb;
+};
+
+inline std::optional<GuestJobs> parse_guest_jobs(const std::string& text) {
+    auto top = parse_flat_object(text, false, true);
+    if (!top) return std::nullopt;
+    auto at = top->find("at");
+    auto list = top->find("instances");
+    if (at == top->end() || at->second.kind != FlatValue::String || !utc_seconds(at->second.text)) return std::nullopt;
+    if (list == top->end() || list->second.kind != FlatValue::Nested) return std::nullopt;
+    GuestJobs g;
+    g.at = at->second.text;
+    auto distro = top->find("distro");
+    if (distro != top->end() && distro->second.kind == FlatValue::String) g.distro = distro->second.text;
+    auto rows = split_json_list(list->second.text);
+    if (!rows) return std::nullopt;
+    for (const auto& row : *rows) {
+        auto obj = parse_flat_object(row, false, true);
+        if (!obj) continue;
+        auto kind = obj->find("kind"), pid = obj->find("pid"), mb = obj->find("private_mb");
+        if (kind == obj->end() || kind->second.kind != FlatValue::String || kind->second.text != "job") continue;
+        if (pid == obj->end() || pid->second.kind != FlatValue::Integer || pid->second.negative || pid->second.magnitude == 0) continue;
+        std::optional<int64_t> value;
+        if (mb != obj->end() && mb->second.kind == FlatValue::Integer && !mb->second.negative) value = mb->second.number;
+        g.job_mb[pid->second.number] = value;
+    }
+    return g;
+}
+
+// A WSL distro's live memory snapshot, `current-wsl.json`, as its logger writes it every sample: when, and its
+// available and total memory. Nothing when the document can't be read as one.
+struct GuestSnapshot {
+    std::string at;
+    uint64_t available_mb = 0, total_mb = 0;
+};
+
+inline std::optional<GuestSnapshot> parse_guest_snapshot(const std::string& text) {
+    auto top = parse_flat_object(text, false, true);
+    if (!top) return std::nullopt;
+    auto at = top->find("at");
+    auto memory = top->find("memory");
+    if (at == top->end() || at->second.kind != FlatValue::String || !utc_seconds(at->second.text)) return std::nullopt;
+    if (memory == top->end() || memory->second.kind != FlatValue::Nested) return std::nullopt;
+    auto m = parse_flat_object(memory->second.text, false, true);
+    if (!m) return std::nullopt;
+    auto avail = m->find("available_mb"), total = m->find("total_mb");
+    if (avail == m->end() || avail->second.kind != FlatValue::Integer || avail->second.negative) return std::nullopt;
+    if (total == m->end() || total->second.kind != FlatValue::Integer || total->second.negative) return std::nullopt;
+    return GuestSnapshot{at->second.text, avail->second.magnitude, total->second.magnitude};
+}
+
 struct StatusInput {
     std::string ns, at;                     // the queue namespace; now, UTC
     std::vector<std::optional<bool>> busy;  // per slot: its mutex held, free, or unknown when it couldn't be probed
@@ -1000,10 +1124,34 @@ struct StatusInput {
     std::string records_dir;
     std::optional<uint64_t> available_mb, total_mb;
     uint64_t min_avail_mb = 0;
-    std::optional<GuestFigures> guest;      // the WSL shim's figures; none from a Windows call
+    std::optional<GuestFigures> guest;      // the WSL shim's figures, or the WSL logger's fresh snapshot from Windows
+    std::string guest_source;               // "shim" or "snapshot" while guest is set
+    std::string guest_why;                  // why there are no guest figures, while there are none
     std::string windows_logger = "not running";  // dm::logger_state
     std::optional<std::string> wsl_logger;  // "running", "not running" or "unknown"; none from a Windows call
+    // The caller's own Claude Code session (its CLAUDE_CODE_SESSION_ID), so each job it started is marked as its own.
+    std::optional<std::string> agent_session;
+    // Each Windows holder's memory, by its pid: the private memory of its process tree, null when it couldn't be read.
+    std::map<int64_t, std::optional<int64_t>> windows_job_mb;
+    // Each WSL distro's fresh report of its jobs, for a WSL holder's memory by its guest_pid.
+    std::vector<GuestJobs> guest_jobs;
 };
+
+// A WSL holder's memory: its job's row in the report of its own distro (a pid is unique only within one), else in the
+// default distro's report when no report names its distro. Null when no fresh report has its pid.
+inline std::optional<int64_t> guest_job_mb(const SlotRecord& r, const std::vector<GuestJobs>& reports) {
+    if (!r.guest_pid) return std::nullopt;
+    const GuestJobs* own = nullptr;
+    const GuestJobs* fallback = nullptr;
+    for (const auto& g : reports) {
+        if (r.guest_distro && g.distro == r.guest_distro) own = &g;
+        else if (!g.distro) fallback = &g;
+    }
+    const GuestJobs* use = own ? own : fallback;
+    if (!use) return std::nullopt;
+    auto it = use->job_mb.find(*r.guest_pid);
+    return it == use->job_mb.end() ? std::nullopt : it->second;
+}
 
 // How many slots status probes (D03 T02 §3): the configured count, or one past the highest slot a live or unknown holder
 // record names, so a holder of a slot above a lowered limit is still listed until it lets go. Capped at the limit's
@@ -1063,6 +1211,8 @@ inline std::string status_json(const StatusInput& in) {
         else o << "null";
     };
     auto state = [](RecordState s) { return s == RecordState::Live ? "live" : "unknown"; };
+    // A job is the caller's own when the Claude Code session that started it is the one asking.
+    auto mine = [&](const SlotRecord& r) { return in.agent_session && r.agent_session == in.agent_session; };
     o << "{\"schema_version\":1,\"ns\":\"" << json_escape(in.ns) << "\",\"at\":\"" << json_escape(in.at) << "\",\"slots\":[";
     for (size_t i = 0; i < in.busy.size(); ++i) {
         if (i) o << ",";
@@ -1085,7 +1235,9 @@ inline std::string status_json(const StatusInput& in) {
         o << ",\"phase\":";
         if (phase) o << "\"" << phase << "\"";
         else o << "null";
-        o << "}}";
+        o << ",\"memory_mb\":";
+        count(r.side == "windows" ? (in.windows_job_mb.count(r.pid) ? in.windows_job_mb.at(r.pid) : std::nullopt) : guest_job_mb(r, in.guest_jobs));
+        o << ",\"mine\":" << (mine(r) ? "true" : "false") << "}}";
     }
     o << "],\"waiters\":[";
     for (size_t i = 0; i < v.waiters.size(); ++i) {
@@ -1093,7 +1245,7 @@ inline std::string status_json(const StatusInput& in) {
         const SlotRecord& r = v.waiters[i].record;
         o << "{" << record_fields(r) << ",\"state\":\"" << state(v.waiters[i].state) << "\",\"waited_s\":";
         count(seconds_between(r.started_at, in.at));
-        o << "}";
+        o << ",\"place\":" << (i + 1) << ",\"mine\":" << (mine(r) ? "true" : "false") << "}";
     }
     auto mb = [&](const std::optional<uint64_t>& n) {
         if (n) o << *n;
@@ -1105,7 +1257,12 @@ inline std::string status_json(const StatusInput& in) {
     mb(in.total_mb);
     o << ",\"min_avail_mb\":" << in.min_avail_mb << "},\"guest\":";
     if (in.guest)
-        o << "{\"available_mb\":" << in.guest->available_mb << ",\"total_mb\":" << in.guest->total_mb << ",\"min_guest_mb\":" << in.guest->min_guest_mb << "}";
+        o << "{\"available_mb\":" << in.guest->available_mb << ",\"total_mb\":" << in.guest->total_mb << ",\"min_guest_mb\":" << in.guest->min_guest_mb
+          << ",\"source\":\"" << json_escape(in.guest_source) << "\"}";
+    else o << "null";
+    // Why WSL's memory is not given, so a reader never takes its absence for plenty.
+    o << ",\"guest_why\":";
+    if (!in.guest && !in.guest_why.empty()) o << "\"" << json_escape(in.guest_why) << "\"";
     else o << "null";
     o << ",\"logger\":{\"windows\":\"" << json_escape(in.windows_logger) << "\",\"wsl\":";
     if (in.wsl_logger) o << "\"" << json_escape(*in.wsl_logger) << "\"";
