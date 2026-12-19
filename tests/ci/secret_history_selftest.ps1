@@ -1,4 +1,4 @@
-﻿# The CI secrets job's self-test (D00 T05 §6, D00 T07 §10): the history scan it runs,
+# The CI secrets job's self-test (D00 T05 §6, D00 T07 §10): the history scan it runs,
 # `pwsh scripts/leak-scan.ps1 -All -RecordPath <path>`, must find a secret that is only in history, write durable
 # redacted deduplicated JSON records with category-aware resolution rules, refuse corrupt/unwritable records cleanly,
 # and verify plan.yml's schedule, artifact wiring, SHA-256 pin, and scripts/check-gitleaks-pin.ps1.
@@ -9,6 +9,8 @@ $repoRoot = Split-Path (Split-Path $PSScriptRoot)
 . (Join-Path $repoRoot 'scripts/lib/scratch.ps1')
 $work = New-BosunScratchFolder -Name 'secret-history'
 $failed = 0
+# Byte-preservation checks compare SHA-256 of the file: decoded text would drop a BOM, and -eq ignores case.
+function Get-FileSha([string]$path) { (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash }
 function Check([string]$name, [bool]$ok, [string]$detail = '') {
   if ($ok) { "ok   $name" } else { "FAIL $name $detail"; $script:failed++ }
 }
@@ -84,9 +86,9 @@ try {
     $fIntro.Count -eq 1 -and $fIntro[0].occurrences -eq 2 -and $fIntro[0].resolution -eq 'open' -and
     $fMerge.Count -eq 1 -and $fMerge[0].occurrences -eq 1 -and $fMerge[0].resolution -eq 'open')
 
-  $beforeFail = [IO.File]::ReadAllText($rec2)
+  $beforeFail = Get-FileSha $rec2
   $null = & $pwsh -NoProfile -File (Join-Path $repo 'scripts/leak-scan.ps1') -Range 'nonexistent-ref-0000' -RecordPath $rec2 2>&1; $codeBad = $LASTEXITCODE
-  Check 'failed scan exits 1 and preserves prior JSON record byte-for-byte' ($codeBad -eq 1 -and [IO.File]::ReadAllText($rec2) -eq $beforeFail)
+  Check 'failed scan exits 1 and preserves prior JSON record byte-for-byte' ($codeBad -eq 1 -and (Get-FileSha $rec2) -eq $beforeFail)
 
   # Tip-removed-but-in-history stays open on -All rescan.
   $null = & $pwsh -NoProfile -File (Join-Path $repo 'scripts/leak-scan.ps1') -All -RecordPath $rec2 2>&1; $codeAllAgain = $LASTEXITCODE
@@ -166,9 +168,9 @@ try {
 
   # 5. Corrupt-read, valid-JSON malformed/duplicate entries, and unwritable-write failures exit 1 leaving prior record intact.
   $corruptRec = Join-Path $work 'corrupt-findings.json'
-  [IO.File]::WriteAllText($corruptRec, '{ not valid json', [Text.UTF8Encoding]::new($false))
+  [IO.File]::WriteAllText($corruptRec, '{ not valid json', [Text.UTF8Encoding]::new($false)); $corruptSha = Get-FileSha $corruptRec
   $corruptOut = & $pwsh -NoProfile -File (Join-Path $cleanRepo 'scripts/leak-scan.ps1') -All -RecordPath $corruptRec 2>&1 | Out-String; $codeCorrupt = $LASTEXITCODE
-  Check 'corrupt existing -RecordPath exits 1 with diagnostic and leaves file untouched' ($codeCorrupt -eq 1 -and $corruptOut -match 'could not be read|invalid|malformed' -and [IO.File]::ReadAllText($corruptRec) -eq '{ not valid json')
+  Check 'corrupt existing -RecordPath exits 1 with diagnostic and leaves file untouched' ($codeCorrupt -eq 1 -and $corruptOut -match 'could not be read|invalid|malformed' -and (Get-FileSha $corruptRec) -eq $corruptSha)
 
   $dupId = 'b' * 64
   $dupRec = Join-Path $work 'dup-findings.json'
@@ -176,25 +178,25 @@ try {
     @{ id = $dupId; category = 'secret'; commit = $introduced; place = 'a.txt:1'; rule = 'r'; fingerprint = $null; occurrences = 1; resolution = 'open' },
     @{ id = $dupId; category = 'secret'; commit = $introduced; place = 'a.txt:1'; rule = 'r'; fingerprint = $null; occurrences = 1; resolution = 'open' }
   ) } | ConvertTo-Json -Depth 6)
-  [IO.File]::WriteAllText($dupRec, $dupJson, [Text.UTF8Encoding]::new($false))
+  [IO.File]::WriteAllText($dupRec, $dupJson, [Text.UTF8Encoding]::new($false)); $dupSha = Get-FileSha $dupRec
   $dupOut = & $pwsh -NoProfile -File (Join-Path $cleanRepo 'scripts/leak-scan.ps1') -All -RecordPath $dupRec 2>&1 | Out-String; $codeDup = $LASTEXITCODE
-  Check 'valid JSON with duplicate IDs exits 1 and preserves file byte-for-byte' ($codeDup -eq 1 -and $dupOut -match 'malformed or duplicate' -and [IO.File]::ReadAllText($dupRec) -eq $dupJson)
+  Check 'valid JSON with duplicate IDs exits 1 and preserves file byte-for-byte' ($codeDup -eq 1 -and $dupOut -match 'malformed or duplicate' -and (Get-FileSha $dupRec) -eq $dupSha)
 
   $badSchemaRec = Join-Path $work 'bad-schema-findings.json'
   $badSchemaJson = (@{ schema_version = 1; findings = @(
     @{ id = 'not-a-sha256'; category = 'secret'; occurrences = 1; resolution = 'weird' }
   ) } | ConvertTo-Json -Depth 6)
-  [IO.File]::WriteAllText($badSchemaRec, $badSchemaJson, [Text.UTF8Encoding]::new($false))
+  [IO.File]::WriteAllText($badSchemaRec, $badSchemaJson, [Text.UTF8Encoding]::new($false)); $badSchemaSha = Get-FileSha $badSchemaRec
   $badSchemaOut = & $pwsh -NoProfile -File (Join-Path $cleanRepo 'scripts/leak-scan.ps1') -All -RecordPath $badSchemaRec 2>&1 | Out-String; $codeBadSchema = $LASTEXITCODE
-  Check 'valid JSON with malformed entry schema exits 1 and preserves file byte-for-byte' ($codeBadSchema -eq 1 -and $badSchemaOut -match 'malformed or duplicate' -and [IO.File]::ReadAllText($badSchemaRec) -eq $badSchemaJson)
+  Check 'valid JSON with malformed entry schema exits 1 and preserves file byte-for-byte' ($codeBadSchema -eq 1 -and $badSchemaOut -match 'malformed or duplicate' -and (Get-FileSha $badSchemaRec) -eq $badSchemaSha)
 
   $noFpRec = Join-Path $work 'missing-fp-findings.json'
   $noFpJson = (@{ schema_version = 1; findings = @(
     @{ id = ('d' * 64); category = 'secret'; commit = $introduced; place = 'a.txt:1'; rule = 'secret (github-pat)'; occurrences = 1; resolution = 'open' }
   ) } | ConvertTo-Json -Depth 6)
-  [IO.File]::WriteAllText($noFpRec, $noFpJson, [Text.UTF8Encoding]::new($false))
+  [IO.File]::WriteAllText($noFpRec, $noFpJson, [Text.UTF8Encoding]::new($false)); $noFpSha = Get-FileSha $noFpRec
   $noFpOut = & $pwsh -NoProfile -File (Join-Path $cleanRepo 'scripts/leak-scan.ps1') -All -RecordPath $noFpRec 2>&1 | Out-String; $codeNoFp = $LASTEXITCODE
-  Check 'valid JSON omitting only the fingerprint key exits 1 and preserves file byte-for-byte' ($codeNoFp -eq 1 -and $noFpOut -match 'malformed or duplicate' -and [IO.File]::ReadAllText($noFpRec) -eq $noFpJson)
+  Check 'valid JSON omitting only the fingerprint key exits 1 and preserves file byte-for-byte' ($codeNoFp -eq 1 -and $noFpOut -match 'malformed or duplicate' -and (Get-FileSha $noFpRec) -eq $noFpSha)
 
   $badCatRec = Join-Path $work 'bad-cat-findings.json'
   $badCatJson = (@{ schema_version = 1; findings = @(
@@ -279,6 +281,39 @@ try {
   $refDoc = [IO.File]::ReadAllText($refRec) | ConvertFrom-Json
   $refFindings = @($refDoc.findings | Where-Object { $_.category -eq 'deny' -and $_.rule -eq 'deny-list entry (in its name)' })
   Check 'denied ref scanned by push then -All produces one canonical ID with occurrences = 2' ($codeRefPush -eq 1 -and $codeRefAll -eq 1 -and $refFindings.Count -eq 1 -and $refFindings[0].occurrences -eq 2)
+
+  # The same, for a ref name holding a byte that is not UTF-8 (0xFF), as a Linux push can carry: the push record goes in
+  # as git's own raw bytes on standard input, and -All must hash the identical bytes. A decode-then-re-encode of the name
+  # (the round 2 bug) turns 0xFF into EF BF BD, so the two scans would give two IDs.
+  [byte[]]$rawRefName = [Text.Encoding]::ASCII.GetBytes("refs/heads/$denyWord-") + [byte[]](0xFF) + [Text.Encoding]::ASCII.GetBytes('-branch')
+  $packed = [Collections.Generic.List[byte]]::new()
+  $packed.AddRange([Text.Encoding]::ASCII.GetBytes("# pack-refs with: peeled fully-peeled sorted `n$refHead "))
+  $packed.AddRange($rawRefName); $packed.Add(10)
+  [IO.File]::WriteAllBytes((Join-Path $refRepo '.git/packed-refs'), $packed.ToArray())
+  git -C $refRepo branch -q -D "$denyWord-branch"
+  $listedRaw = $false
+  $probe = [Diagnostics.ProcessStartInfo]::new('git')
+  foreach ($a in '-C', $refRepo, 'for-each-ref', '--format=%(refname)') { $probe.ArgumentList.Add($a) }
+  $probe.RedirectStandardOutput = $true; $probe.UseShellExecute = $false
+  $probeProc = [Diagnostics.Process]::Start($probe); $probeOut = [IO.MemoryStream]::new(); $probeProc.StandardOutput.BaseStream.CopyTo($probeOut); $probeProc.WaitForExit()
+  $listedRaw = [Convert]::ToHexString($probeOut.ToArray()).Contains([Convert]::ToHexString($rawRefName))
+  Check 'the fixture ref name reaches git as raw bytes, 0xFF intact' $listedRaw
+  $rawRec = Join-Path $work 'raw-ref-dedup.json'
+  $pushLine = [Collections.Generic.List[byte]]::new()
+  $pushLine.AddRange($rawRefName); $pushLine.AddRange([Text.Encoding]::ASCII.GetBytes(" $refHead ")); $pushLine.AddRange($rawRefName); $pushLine.AddRange([Text.Encoding]::ASCII.GetBytes(" $zeroSha`n"))
+  $scan = [Diagnostics.ProcessStartInfo]::new($pwsh)
+  foreach ($a in '-NoProfile', '-File', (Join-Path $refRepo 'scripts/leak-scan.ps1'), '-Remote', 'origin', '-RecordPath', $rawRec) { $scan.ArgumentList.Add($a) }
+  $scan.RedirectStandardInput = $true; $scan.RedirectStandardOutput = $true; $scan.RedirectStandardError = $true; $scan.UseShellExecute = $false
+  $scanProc = [Diagnostics.Process]::Start($scan)
+  $scanOutTask = $scanProc.StandardOutput.ReadToEndAsync(); $scanErrTask = $scanProc.StandardError.ReadToEndAsync()
+  $lineBytes = $pushLine.ToArray(); $scanProc.StandardInput.BaseStream.Write($lineBytes, 0, $lineBytes.Length); $scanProc.StandardInput.Close()
+  if (-not $scanProc.WaitForExit(300000)) { $scanProc.Kill($true); throw 'the raw-stdin push scan did not finish in 5 minutes' }
+  $null = $scanOutTask.Result, $scanErrTask.Result
+  $codeRawPush = $scanProc.ExitCode
+  $null = & $pwsh -NoProfile -File (Join-Path $refRepo 'scripts/leak-scan.ps1') -All -RecordPath $rawRec 2>&1; $codeRawAll = $LASTEXITCODE
+  $rawDoc = [IO.File]::ReadAllText($rawRec) | ConvertFrom-Json
+  $rawFindings = @($rawDoc.findings | Where-Object { $_.category -eq 'deny' -and $_.rule -eq 'deny-list entry (in its name)' })
+  Check 'a non-UTF-8 denied ref pushed through raw stdin then scanned by -All keeps one ID with occurrences = 2' ($codeRawPush -eq 1 -and $codeRawAll -eq 1 -and $rawFindings.Count -eq 1 -and $rawFindings[0].occurrences -eq 2) "(push exit $codeRawPush, -All exit $codeRawAll, $($rawFindings.Count) finding(s))"
 
   $dirTarget = Join-Path $work 'record-is-dir'
   New-Item -ItemType Directory -Force -Path $dirTarget | Out-Null
