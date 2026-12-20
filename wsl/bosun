@@ -256,8 +256,25 @@ hold_pid=$!
 exec 3>"$pipes/in" 4<"$pipes/out"
 rm -rf "$pipes"
 
+# bosun.exe answers by the end of the wait at the latest (slot -1 when it ran out), so an answer still missing well past
+# it means the acquire is lost: on 2026-12-20 its Windows process ended after the wait while the WSL relay lived on and
+# never passed the reply, holding a fleet update for good. A lost acquire is stopped and taken as an unavailable slot
+# service, as a dead one already is (its pipe closes). With no wait limit (0) only the pipe closing ends the wait.
+reply_grace_s="$(env_limit BOSUN_REPLY_GRACE_S 0 86400)" || reply_grace_s=120
 reply=""
-read -r reply <&4
+while :; do
+  part=""
+  IFS= read -r -t 2 part <&4
+  rc=$?
+  reply="$reply$part"  # a timed-out read keeps what it had read so far
+  [ "$rc" -le 128 ] && break  # a whole line, or the pipe closed
+  if [ "$MAX_WAIT" -gt 0 ] && [ $(( $(now_ms) - began_ms )) -ge $(( (MAX_WAIT + reply_grace_s) * 1000 )) ]; then
+    echo "[bosun] no answer from the slot service ${reply_grace_s} s past the ${MAX_WAIT} s wait: its acquire is lost" >&2
+    kill "$hold_pid" 2>/dev/null
+    reply=""
+    break
+  fi
+done
 reply="${reply%$'\r'}"
 if [ "$reply" = "skipped" ] || { [ -n "$OR_SKIP" ] && [ "${reply%% *}" != "acquired" ]; }; then
   # --or-skip never starts a job without its place, so a slot service that can't answer skips it too, and says so.

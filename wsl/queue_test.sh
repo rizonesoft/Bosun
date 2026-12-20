@@ -164,5 +164,21 @@ fi
 BOSUN_EXE=/bin/false "$SHIM" run --ns "$NS" -- bash -c 'exit 5' 2>/dev/null
 [ $? = 5 ]; check $? "job still runs if the slot service is unavailable"
 
+# An acquire whose answer never comes must not hold its job for good (2026-12-20: the Windows half ended after the wait,
+# its WSL relay lived on and never passed the reply). Past the wait and the grace the job runs without a slot, --or-skip
+# starts nothing, and the mute acquire is stopped either way.
+printf '%s\n' '#!/bin/bash' '[ "${1:-}" = acquire ] && exec sleep 3171' 'exit 1' >"$WORK/mute.sh"
+chmod +x "$WORK/mute.sh"
+t0=$(date +%s)
+BOSUN_EXE="$WORK/mute.sh" BOSUN_REPLY_GRACE_S=1 timeout 30 "$SHIM" run --ns "$NS" --max-wait 1 --min-guest-mb 0 -- bash -c 'exit 6' 2>/dev/null
+code=$?; took=$(( $(date +%s) - t0 ))
+[ "$code" = 6 ] && [ "$took" -lt 20 ]; check $? "a reply that never comes runs the job without a slot after the wait (exit $code in ${took}s)"
+BOSUN_EXE="$WORK/mute.sh" BOSUN_REPLY_GRACE_S=1 timeout 30 "$SHIM" run --or-skip --ns "$NS" --max-wait 1 --min-guest-mb 0 -- touch "$WORK/ran" 2>/dev/null
+code=$?
+[ "$code" = 75 ] && [ ! -e "$WORK/ran" ]; check $? "with --or-skip a reply that never comes starts nothing (exit $code)"
+sleep 1
+! pgrep -fx 'sleep 3171' >/dev/null; check $? "the mute acquire is stopped"
+pkill -fx 'sleep 3171' 2>/dev/null
+
 rm -rf "$WORK"
 [ "$fail" = 0 ] && echo "all passed" || { echo "$fail failed"; exit 1; }
