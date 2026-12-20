@@ -752,11 +752,26 @@ def busy_pct(before, after):
     return min(100, int(100 * busy / total + 0.5))
 
 
-# The logger's last cpu_times reading: CPU use is the change between two samples, so the first sample has none.
-_last_cpu = {"times": None}
+# The logger's last cpu_times reading: CPU use is the change between two samples, so the first sample has none. `sampled`
+# says whether a sample was taken before, so a missing baseline after a failed read is not called the first sample.
+_last_cpu = {"times": None, "sampled": False}
 
 
-def snapshot_json(at, interval, memory, repos, processes, history_written=True, cpu_pct=None):
+def cpu_why(before, after, sampled):
+    """Why a sample has no CPU figure, said by the logger, the one that knows (completion review of 46b0ac8), or None
+    when the figure was measured."""
+    if after is None:
+        return "WSL's /proc/stat couldn't be read"
+    if before is None:
+        if sampled:
+            return "WSL's logger couldn't read /proc/stat last sample, and CPU use needs two readings"
+        return "WSL's logger has taken one sample so far, and CPU use needs two"
+    if busy_pct(before, after) is None:
+        return "WSL's processor counters didn't move between two samples"
+    return None
+
+
+def snapshot_json(at, interval, memory, repos, processes, history_written=True, cpu_pct=None, cpu_why_text=None):
     """current-wsl.json: the schema bosun.exe writes for Windows (dm::snapshot_json), side wsl and no VM view, and the
     distro's CPU use over the last interval (2026-12-19), null until a second sample can measure it."""
     group = lambda label, rows: [
@@ -773,7 +788,7 @@ def snapshot_json(at, interval, memory, repos, processes, history_written=True, 
         "repos": group("repo", repos),
         "processes": group("name", processes),
         "history_written": history_written,
-        "cpu": {"busy_pct": cpu_pct},
+        "cpu": {"busy_pct": cpu_pct} if cpu_pct is not None or not cpu_why_text else {"busy_pct": None, "why": cpu_why_text},
     }
     return json.dumps(doc, ensure_ascii=False, separators=(",", ":"))
 
@@ -857,7 +872,9 @@ def sample(log_dir, cache, interval=30):
     mem = meminfo()
     times = cpu_times()
     cpu_pct = busy_pct(_last_cpu["times"], times)
+    why = cpu_why(_last_cpu["times"], times, _last_cpu["sampled"])
     _last_cpu["times"] = times
+    _last_cpu["sampled"] = True
     # The live snapshot (D01 T01 §4) holds the same figures as these rows; a figure not measured has no row and is null.
     memory = {
         "available_mb": mem["MemAvailable"] // 1024,
@@ -890,7 +907,7 @@ def sample(log_dir, cache, interval=30):
     except OSError as e:
         history_written = False
         print(f"[bosun] can't add this sample to {path} ({e}): history is being lost, though sampling goes on", file=sys.stderr)
-    write_snapshot(log_dir, snapshot_json(ts + "Z", interval, memory, repo_rows, top, history_written, cpu_pct))
+    write_snapshot(log_dir, snapshot_json(ts + "Z", interval, memory, repo_rows, top, history_written, cpu_pct, why))
     write_instances(log_dir)
 
 

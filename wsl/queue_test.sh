@@ -42,6 +42,16 @@ printf '#!/bin/sh\nprintf "%%s\\n" "$@"\n' > "$WORK/args.sh"; chmod +x "$WORK/ar
 BOSUN_EXE="$WORK/args.sh" "$SHIM" status --ns "$NS" | grep -q -- '--guest-cpu-pct'; [ $? = 1 ]; check $? "the text status measures no CPU, so it stays as quick as it was"
 got="$(BOSUN_EXE="$WORK/args.sh" "$SHIM" status --ns "$NS" --json | grep -A1 -- '--guest-cpu-pct' | tail -1)"
 case "$got" in [0-9]|[0-9][0-9]|100) check 0 "the shim passes its CPU figure as --guest-cpu-pct (got $got)" ;; *) check 1 "the shim passes its CPU figure as --guest-cpu-pct (got $got)" ;; esac
+# A bosun.exe older than the CPU figure refuses --guest-cpu-pct with 64 (review of 46b0ac8): the shim asks again without
+# it, so the queue is still read; a status that fails otherwise keeps its own code.
+printf '%s\n' '#!/bin/sh' 'for a in "$@"; do [ "$a" = --guest-cpu-pct ] && { echo "[bosun] bad options" >&2; exit 64; }; done' 'echo "{\"slots\":[]}"' >"$WORK/old.sh"
+chmod +x "$WORK/old.sh"
+got="$(BOSUN_EXE="$WORK/old.sh" "$SHIM" status --ns "$NS" --json 2>"$WORK/old.err")"; code=$?
+[ "$code" = 0 ] && [ "$got" = '{"slots":[]}' ] && [ ! -s "$WORK/old.err" ]; check $? "status --json still reads the queue from a bosun.exe older than the CPU figure (exit $code, got $got)"
+printf '%s\n' '#!/bin/sh' 'echo "[bosun] bad options" >&2' 'exit 64' >"$WORK/refuses.sh"
+chmod +x "$WORK/refuses.sh"
+BOSUN_EXE="$WORK/refuses.sh" "$SHIM" status --ns "$NS" --json 2>"$WORK/refuses.err" >/dev/null; code=$?
+[ "$code" = 64 ] && grep -q 'bad options' "$WORK/refuses.err"; check $? "options refused anyway are refused again and said (exit $code)"
 got="$("$SHIM" run --ns "$NS" --min-avail-mb 0 -- bash -c 'printf "%s" "$BOSUN_EXE"')"
 [ "$got" = "$BOSUN_EXE" ]; check $? "a child inherits the explicit BOSUN_EXE"
 

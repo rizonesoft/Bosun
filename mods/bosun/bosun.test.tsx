@@ -310,6 +310,19 @@ test('a CPU figure that was not read is said with why, never drawn as 0%', async
   await ui.unmount()
 })
 
+test('memory figures that do not add up, or a CPU figure past 100, are said and never break the pane', async ($, on) => {
+  const ui = await mountWith($, on, {
+    ...STATUS,
+    cpu: { busy_pct: 140, why: null },
+    guest: { ...STATUS.guest, available_mb: 2048, total_mb: 1024 },
+  })
+  expect((await ui.find({ key: 'load-wsl-mem' }))?.text).toContain('more free memory than there is')
+  expect(await ui.find({ key: 'load-windows-cpu-meter' })).toBeDefined()
+  expect((await ui.find({ key: 'load-windows-mem-figure' }))?.text).toContain('26.3 GB free') // the rest is still drawn
+  expect((await ui.find({ type: 'Text', text: /Lighthouse/ }))).toBeDefined()
+  await ui.unmount()
+})
+
 test('an older bosun.exe with no CPU fields still draws the pane, and says why CPU is missing', async ($, on) => {
   const { cpu: _cpu, ...noCpu } = STATUS
   const ui = await mountWith($, on, { ...noCpu, guest: { available_mb: 11572, total_mb: 20004, min_guest_mb: 3072, source: 'shim' } })

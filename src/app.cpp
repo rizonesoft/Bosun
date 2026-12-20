@@ -870,7 +870,8 @@ void fill_status_extras(dm::StatusInput& in, const Options& o);
 class CpuSample {
 public:
     static constexpr ULONGLONG kCpuSampleMs = 250;
-    CpuSample() : read_(times(first_)), started_(GetTickCount64()) {}
+    // The error is kept at the failed call (review of 46b0ac8): status makes other calls before finish reads it.
+    CpuSample() : read_(times(first_)), error_(read_ ? 0 : GetLastError()), started_(GetTickCount64()) {}
     // The figure, or nothing with why.
     std::optional<int> finish(std::string& why) {
         dm::CpuTimes last;
@@ -879,7 +880,8 @@ public:
             if (gone < kCpuSampleMs) Sleep(static_cast<DWORD>(kCpuSampleMs - gone));
         }
         if (!read_ || !times(last)) {
-            why = "Windows' processor times can't be read (error " + std::to_string(GetLastError()) + ")";
+            DWORD error = read_ ? GetLastError() : error_;
+            why = "Windows' processor times can't be read (error " + std::to_string(error) + ")";
             return std::nullopt;
         }
         auto pct = dm::busy_between(first_, last);
@@ -897,6 +899,7 @@ private:
     }
     dm::CpuTimes first_;
     bool read_;
+    DWORD error_;
     ULONGLONG started_;
 };
 int cmd_status(const Options& o) {
@@ -1654,7 +1657,9 @@ void fill_status_extras(dm::StatusInput& in, const Options& o) {
     in.guest_source = "snapshot";
     in.guest_cpu_pct = snap->cpu_pct;
     if (!snap->cpu_given) in.guest_cpu_why = "WSL's logger is older than the CPU figure (wsl/install.sh puts in the new one)";
-    else if (!snap->cpu_pct) in.guest_cpu_why = "WSL's logger has taken one sample so far, and CPU use needs two";
+    // The logger says why itself; one that gives no why is older than the reason (review of 46b0ac8), and nothing more
+    // than its missing figure can be told.
+    else if (!snap->cpu_pct) in.guest_cpu_why = snap->cpu_why.empty() ? "WSL's logger gave no CPU figure for its last interval" : snap->cpu_why;
 }
 
 // A small file's text, or nothing with why. A file that went while it was read is `gone`, not a fault.

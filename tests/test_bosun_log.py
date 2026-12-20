@@ -154,17 +154,39 @@ class Snapshot(unittest.TestCase):
         self.assertEqual(doc["cpu"], {"busy_pct": 33})
 
     def test_the_logger_writes_cpu_from_its_second_sample(self):
-        dl._last_cpu["times"] = None
+        dl._last_cpu.update(times=None, sampled=False)
         with contextlib.redirect_stderr(io.StringIO()):
             dl.sample(self.dir, {}, interval=5)
             with open(self.path(), encoding="utf-8") as f:
-                self.assertIsNone(json.load(f)["cpu"]["busy_pct"])
+                cpu = json.load(f)["cpu"]
+            self.assertIsNone(cpu["busy_pct"])
+            self.assertEqual(cpu["why"], "WSL's logger has taken one sample so far, and CPU use needs two")
             time.sleep(0.2)
             dl.sample(self.dir, {}, interval=5)
         with open(self.path(), encoding="utf-8") as f:
             pct = json.load(f)["cpu"]["busy_pct"]
         self.assertIsInstance(pct, int)
         self.assertTrue(0 <= pct <= 100)
+
+    def test_a_failed_cpu_read_says_so_and_is_not_called_the_first_sample(self):
+        """Review of 46b0ac8: an established logger whose /proc/stat read fails gives null with the logger's own why,
+        and the sample after, whose baseline is missing, says that, not that it has taken one sample."""
+        dl._last_cpu.update(times=None, sampled=False)
+        reads = iter([(100, 1000), (400, 1900), None, (700, 2800), (1000, 3700)])
+        whys = []
+        with contextlib.redirect_stderr(io.StringIO()), unittest.mock.patch.object(dl, "cpu_times", lambda *a: next(reads)):
+            for _ in range(5):
+                dl.sample(self.dir, {}, interval=5)
+                with open(self.path(), encoding="utf-8") as f:
+                    cpu = json.load(f)["cpu"]
+                whys.append((cpu["busy_pct"], cpu.get("why")))
+        self.assertEqual(whys, [
+            (None, "WSL's logger has taken one sample so far, and CPU use needs two"),
+            (33, None),
+            (None, "WSL's /proc/stat couldn't be read"),
+            (None, "WSL's logger couldn't read /proc/stat last sample, and CPU use needs two readings"),
+            (33, None),
+        ])
 
     def test_a_history_that_cant_be_written_still_gives_a_snapshot_and_sampling_goes_on(self):
         csv = os.path.join(self.dir, "wsl-" + datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d") + ".csv")

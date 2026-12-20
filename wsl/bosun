@@ -107,9 +107,17 @@ if [ "${1:-}" = "status" ]; then
   shift
   [ -n "$MIN_GUEST_MB" ] && args+=(--min-guest-mb "$MIN_GUEST_MB")  # else bosun.exe takes it from config.json
   # CPU only for the JSON reader (the Claude Code mod), so the text status stays as quick as it was.
-  for a in "$@"; do [ "$a" = "--json" ] && args+=(--guest-cpu-pct "$(guest_cpu_pct)") && break; done
-  exec "$EXE" status "${args[@]}" --guest-avail-mb "$(guest_avail_mb)" --guest-total-mb "$(guest_total_mb)" \
-    --wsl-logger "$(wsl_logger)" "$@"
+  cpu=()
+  for a in "$@"; do [ "$a" = "--json" ] && cpu=(--guest-cpu-pct "$(guest_cpu_pct)") && break; done
+  base=("${args[@]}" --guest-avail-mb "$(guest_avail_mb)" --guest-total-mb "$(guest_total_mb)" --wsl-logger "$(wsl_logger)")
+  [ "${#cpu[@]}" -gt 0 ] || exec "$EXE" status "${base[@]}" "$@"
+  # A bosun.exe older than the CPU figure refuses the flag (64) before it writes anything (review of 46b0ac8), so the
+  # shim asks again without it: the queue is still read, and the reader says CPU is missing. The refusal names no flag,
+  # so any 64 is asked again; options of the caller's own that are bad are refused again, and that refusal is shown.
+  "$EXE" status "${base[@]}" "${cpu[@]}" "$@" 2>/dev/null
+  code=$?
+  [ "$code" = 64 ] && exec "$EXE" status "${base[@]}" "$@"
+  exit "$code"
 fi
 # config resolves the same Linux variables its jobs honour (completion review of D01 T01 §5): they cross to bosun.exe
 # through WSLENV, so it says a bad one and reports what a job here would use.

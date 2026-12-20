@@ -1104,8 +1104,12 @@ struct GuestSnapshot {
     // when the logger is older than the figure, so the reader can say which.
     std::optional<int> cpu_pct;
     bool cpu_given = false;
+    // The logger's own why when it gave no figure (completion review of 46b0ac8), at most kCpuWhyMax bytes; empty from
+    // an older logger that gives none.
+    std::string cpu_why;
     int64_t interval_s = 0;
 };
+inline constexpr size_t kCpuWhyMax = 200;
 
 // A CPU figure as status gives it: a whole percent from 0 to 100; a value that is no number, or below 0, was not read.
 inline std::optional<int> cpu_percent(double value) {
@@ -1140,6 +1144,8 @@ inline std::optional<GuestSnapshot> parse_guest_snapshot(const std::string& text
     auto avail = m->find("available_mb"), total = m->find("total_mb");
     if (avail == m->end() || avail->second.kind != FlatValue::Integer || avail->second.negative) return std::nullopt;
     if (total == m->end() || total->second.kind != FlatValue::Integer || total->second.negative) return std::nullopt;
+    // More available than there is (review of 46b0ac8) is no reading of memory: the pane would draw a negative meter.
+    if (avail->second.magnitude > total->second.magnitude) return std::nullopt;
     GuestSnapshot snap{at->second.text, avail->second.magnitude, total->second.magnitude};
     auto interval = top->find("interval_s");
     if (interval != top->end() && interval->second.kind == FlatValue::Integer && !interval->second.negative) snap.interval_s = interval->second.number;
@@ -1148,7 +1154,12 @@ inline std::optional<GuestSnapshot> parse_guest_snapshot(const std::string& text
     if (cpu != top->end() && cpu->second.kind == FlatValue::Nested) {
         if (auto c = parse_flat_object(cpu->second.text, false, true)) {
             auto busy = c->find("busy_pct");
-            if (busy != c->end() && busy->second.kind == FlatValue::Null) snap.cpu_given = true;
+            if (busy != c->end() && busy->second.kind == FlatValue::Null) {
+                snap.cpu_given = true;
+                auto why = c->find("why");
+                if (why != c->end() && why->second.kind == FlatValue::String && why->second.text.size() <= kCpuWhyMax)
+                    snap.cpu_why = why->second.text;
+            }
             else if (busy != c->end() && busy->second.kind == FlatValue::Integer && !busy->second.negative && busy->second.magnitude <= 100) {
                 snap.cpu_given = true;
                 snap.cpu_pct = static_cast<int>(busy->second.magnitude);

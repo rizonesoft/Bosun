@@ -962,6 +962,14 @@ static void status_mod() {
     CHECK(withCpu && withCpu->cpu_given && withCpu->cpu_pct == std::optional<int>(41) && withCpu->interval_s == 30);
     auto firstSample = dm::parse_guest_snapshot("{\"at\":\"2026-12-19T01:44:05Z\",\"memory\":{\"available_mb\":1,\"total_mb\":2},\"cpu\":{\"busy_pct\":null}}");
     CHECK(firstSample && firstSample->cpu_given && !firstSample->cpu_pct);
+    CHECK(firstSample && firstSample->cpu_why.empty());
+    // The logger's own why passes through (review of 46b0ac8); one too long to be a reason is dropped, not the figure.
+    auto failedRead = dm::parse_guest_snapshot("{\"at\":\"2026-12-19T01:44:05Z\",\"memory\":{\"available_mb\":1,\"total_mb\":2},\"cpu\":{\"busy_pct\":null,\"why\":\"WSL's /proc/stat couldn't be read\"}}");
+    CHECK(failedRead && failedRead->cpu_given && !failedRead->cpu_pct && failedRead->cpu_why == "WSL's /proc/stat couldn't be read");
+    auto longWhy = dm::parse_guest_snapshot("{\"at\":\"2026-12-19T01:44:05Z\",\"memory\":{\"available_mb\":1,\"total_mb\":2},\"cpu\":{\"busy_pct\":null,\"why\":\"" + std::string(dm::kCpuWhyMax + 1, 'x') + "\"}}");
+    CHECK(longWhy && longWhy->cpu_given && longWhy->cpu_why.empty());
+    // More available than there is is no snapshot (review of 46b0ac8), so the pane never draws a negative meter.
+    CHECK(!dm::parse_guest_snapshot("{\"at\":\"2026-12-19T01:44:05Z\",\"memory\":{\"available_mb\":2048,\"total_mb\":1024}}"));
     CHECK(snap && !snap->cpu_given && !snap->cpu_pct);
     auto badCpu = dm::parse_guest_snapshot("{\"at\":\"2026-12-19T01:44:05Z\",\"memory\":{\"available_mb\":1,\"total_mb\":2},\"cpu\":{\"busy_pct\":250}}");
     CHECK(badCpu && !badCpu->cpu_given && !badCpu->cpu_pct && badCpu->available_mb == 1);  // memory still counts

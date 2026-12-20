@@ -290,7 +290,8 @@ export const register: Register = (on, options) => {
     // the figure in words beside it, so no reading depends on colour alone. A figure not read says so, with why.
     const meter = (key: string, pct: number, color: string) => {
       // Characters, not background colour: they show on a terminal without colour too.
-      const full = Math.round((pct / 100) * BAR)
+      // A figure outside 0 to 100 from any bosun.exe still draws a meter, never a thrown repeat.
+      const full = Math.min(BAR, Math.max(0, Math.round((pct / 100) * BAR)))
       return (
         <Box key={`${key}-meter`}>
           <Text color={color}>{'\u2588'.repeat(full)}</Text>
@@ -324,8 +325,11 @@ export const register: Register = (on, options) => {
       return loadRow(key, name, pct, pct == null ? 'warning' : cpuColor(pct), `${spark(history)}${note}`, c ? (c.why ?? 'not read') : older)
     }
     const memRow = (key: string, name: string, available: number | null, total: number | null, floor: number) => {
-      const used = available == null || total == null || total <= 0 ? undefined : Math.round((100 * (total - available)) / total)
-      return loadRow(key, name, used, available == null ? 'warning' : memColor(available, floor), `${gb(available)} free`, 'its free memory was not read')
+      // More free than there is (review of 46b0ac8) is no reading: said, never drawn as a meter below empty.
+      const absurd = available != null && total != null && available > total
+      const used = available == null || total == null || total <= 0 || absurd ? undefined : Math.round((100 * (total - available)) / total)
+      return loadRow(key, name, used, available == null || absurd ? 'warning' : memColor(available, floor), `${gb(available)} free`,
+        absurd ? 'its figures give more free memory than there is' : 'its free memory was not read')
     }
     const job = (j: BosunHolder | BosunWaiter, tail: string) => (
       <Text>
