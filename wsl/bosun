@@ -261,6 +261,10 @@ rm -rf "$pipes"
 # never passed the reply, holding a fleet update for good. A lost acquire is stopped and taken as an unavailable slot
 # service, as a dead one already is (its pipe closes). With no wait limit (0) only the pipe closing ends the wait.
 reply_grace_s="$(env_limit BOSUN_REPLY_GRACE_S 0 86400)" || reply_grace_s=120
+# Cancelled while it waits, the shim stops the acquire too: a lost relay does not end when its pipes close.
+trap 'kill "$hold_pid" 2>/dev/null; exit 143' TERM
+trap 'kill "$hold_pid" 2>/dev/null; exit 130' INT
+trap 'kill "$hold_pid" 2>/dev/null; exit 129' HUP
 reply=""
 while :; do
   part=""
@@ -275,6 +279,7 @@ while :; do
     break
   fi
 done
+trap - TERM INT HUP
 reply="${reply%$'\r'}"
 if [ "$reply" = "skipped" ] || { [ -n "$OR_SKIP" ] && [ "${reply%% *}" != "acquired" ]; }; then
   # --or-skip never starts a job without its place, so a slot service that can't answer skips it too, and says so.

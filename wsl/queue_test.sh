@@ -166,19 +166,29 @@ BOSUN_EXE=/bin/false "$SHIM" run --ns "$NS" -- bash -c 'exit 5' 2>/dev/null
 
 # An acquire whose answer never comes must not hold its job for good (2026-12-20: the Windows half ended after the wait,
 # its WSL relay lived on and never passed the reply). Past the wait and the grace the job runs without a slot, --or-skip
-# starts nothing, and the mute acquire is stopped either way.
-printf '%s\n' '#!/bin/bash' '[ "${1:-}" = acquire ] && exec sleep 3171' 'exit 1' >"$WORK/mute.sh"
+# starts nothing, and the mute acquire is stopped either way; so it is when the shim is cancelled while it waits. Each
+# mute acquire writes its own pid, so a second copy of this suite is neither counted nor stopped.
+printf '%s\n' '#!/bin/bash' '[ "${1:-}" = acquire ] && echo $$ >"$MUTE_PID" && exec sleep 3171' 'exit 1' >"$WORK/mute.sh"
 chmod +x "$WORK/mute.sh"
+gone() { local p; p="$(cat "$1" 2>/dev/null)" && [ -n "$p" ] && sleep 1 && ! kill -0 "$p" 2>/dev/null; }
+stop() { local p; p="$(cat "$1" 2>/dev/null)" && [ -n "$p" ] && kill "$p" 2>/dev/null; }
 t0=$(date +%s)
-BOSUN_EXE="$WORK/mute.sh" BOSUN_REPLY_GRACE_S=1 timeout 30 "$SHIM" run --ns "$NS" --max-wait 1 --min-guest-mb 0 -- bash -c 'exit 6' 2>/dev/null
+MUTE_PID="$WORK/mute1.pid" BOSUN_EXE="$WORK/mute.sh" BOSUN_REPLY_GRACE_S=1 timeout 30 "$SHIM" run --ns "$NS" --max-wait 1 --min-guest-mb 0 -- bash -c 'exit 6' 2>/dev/null
 code=$?; took=$(( $(date +%s) - t0 ))
 [ "$code" = 6 ] && [ "$took" -lt 20 ]; check $? "a reply that never comes runs the job without a slot after the wait (exit $code in ${took}s)"
-BOSUN_EXE="$WORK/mute.sh" BOSUN_REPLY_GRACE_S=1 timeout 30 "$SHIM" run --or-skip --ns "$NS" --max-wait 1 --min-guest-mb 0 -- touch "$WORK/ran" 2>/dev/null
+gone "$WORK/mute1.pid"; check $? "the mute acquire is stopped after the wait"
+MUTE_PID="$WORK/mute2.pid" BOSUN_EXE="$WORK/mute.sh" BOSUN_REPLY_GRACE_S=1 timeout 30 "$SHIM" run --or-skip --ns "$NS" --max-wait 1 --min-guest-mb 0 -- touch "$WORK/ran" 2>/dev/null
 code=$?
 [ "$code" = 75 ] && [ ! -e "$WORK/ran" ]; check $? "with --or-skip a reply that never comes starts nothing (exit $code)"
-sleep 1
-! pgrep -fx 'sleep 3171' >/dev/null; check $? "the mute acquire is stopped"
-pkill -fx 'sleep 3171' 2>/dev/null
+gone "$WORK/mute2.pid"; check $? "the mute acquire is stopped after an --or-skip wait"
+MUTE_PID="$WORK/mute3.pid" BOSUN_EXE="$WORK/mute.sh" "$SHIM" run --ns "$NS" --max-wait 600 --min-guest-mb 0 -- touch "$WORK/ran" 2>/dev/null &
+shim=$!
+for _ in $(seq 1 50); do [ -s "$WORK/mute3.pid" ] && break; sleep 0.1; done
+kill -TERM "$shim" 2>/dev/null
+wait "$shim"; code=$?
+[ "$code" = 143 ] && [ ! -e "$WORK/ran" ]; check $? "a shim cancelled while it waits starts nothing (exit $code)"
+gone "$WORK/mute3.pid"; check $? "a shim cancelled while it waits stops the mute acquire"
+for f in "$WORK"/mute*.pid; do stop "$f"; done
 
 rm -rf "$WORK"
 [ "$fail" = 0 ] && echo "all passed" || { echo "$fail failed"; exit 1; }
