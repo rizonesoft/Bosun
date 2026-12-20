@@ -726,8 +726,39 @@ def psi_full_avg10_x100():
     return None
 
 
-def snapshot_json(at, interval, memory, repos, processes, history_written=True):
-    """current-wsl.json: the schema bosun.exe writes for Windows (dm::snapshot_json), side wsl and no VM view."""
+def cpu_times(path="/proc/stat"):
+    """The distro's processor time so far, (busy, total) in clock ticks from /proc/stat's first line, or None when it
+    can't be read. Busy is all but idle and iowait, as top counts it; total stops at steal, since guest time is already
+    in user."""
+    try:
+        with open(path, encoding="ascii") as f:
+            fields = f.readline().split()
+        if not fields or fields[0] != "cpu" or len(fields) < 9:
+            return None
+        ticks = [int(v) for v in fields[1:9]]
+    except (OSError, ValueError):
+        return None
+    total = sum(ticks)
+    return total - ticks[3] - ticks[4], total
+
+
+def busy_pct(before, after):
+    """The whole percent of the distro's processors busy between two cpu_times readings, or None: not measured is not 0."""
+    if before is None or after is None:
+        return None
+    busy, total = after[0] - before[0], after[1] - before[1]
+    if total <= 0 or busy < 0:
+        return None
+    return min(100, int(100 * busy / total + 0.5))
+
+
+# The logger's last cpu_times reading: CPU use is the change between two samples, so the first sample has none.
+_last_cpu = {"times": None}
+
+
+def snapshot_json(at, interval, memory, repos, processes, history_written=True, cpu_pct=None):
+    """current-wsl.json: the schema bosun.exe writes for Windows (dm::snapshot_json), side wsl and no VM view, and the
+    distro's CPU use over the last interval (2026-12-19), null until a second sample can measure it."""
     group = lambda label, rows: [
         {label: key, "processes": count, "private_mb": private_kb // 1024, "rss_mb": rss_kb // 1024}
         for key, (count, private_kb, rss_kb) in rows
@@ -742,6 +773,7 @@ def snapshot_json(at, interval, memory, repos, processes, history_written=True):
         "repos": group("repo", repos),
         "processes": group("name", processes),
         "history_written": history_written,
+        "cpu": {"busy_pct": cpu_pct},
     }
     return json.dumps(doc, ensure_ascii=False, separators=(",", ":"))
 
@@ -823,6 +855,9 @@ def sample(log_dir, cache, interval=30):
     now = datetime.datetime.now(datetime.timezone.utc)
     ts = now.strftime("%Y-%m-%dT%H:%M:%S")
     mem = meminfo()
+    times = cpu_times()
+    cpu_pct = busy_pct(_last_cpu["times"], times)
+    _last_cpu["times"] = times
     # The live snapshot (D01 T01 §4) holds the same figures as these rows; a figure not measured has no row and is null.
     memory = {
         "available_mb": mem["MemAvailable"] // 1024,
@@ -855,7 +890,7 @@ def sample(log_dir, cache, interval=30):
     except OSError as e:
         history_written = False
         print(f"[bosun] can't add this sample to {path} ({e}): history is being lost, though sampling goes on", file=sys.stderr)
-    write_snapshot(log_dir, snapshot_json(ts + "Z", interval, memory, repo_rows, top, history_written))
+    write_snapshot(log_dir, snapshot_json(ts + "Z", interval, memory, repo_rows, top, history_written, cpu_pct))
     write_instances(log_dir)
 
 

@@ -33,6 +33,15 @@ wait "$first"
 # status honours BOSUN_SLOTS too, and a nested shim keeps an explicit BOSUN_EXE.
 got="$(BOSUN_SLOTS=3 "$SHIM" status --ns "$NS" | tr -d '\r' | head -1)"
 [ "$got" = "slots busy: 0 of 3" ]; check $? "status uses BOSUN_SLOTS (got $got)"
+
+# status --json gives WSL's CPU use (2026-12-19): measured by the shim, a whole percent of the distro's processors, and
+# only for the JSON reader; bosun.exe gives Windows' beside it. Neither is ever 0 for unknown: null with why.
+cpu="$("$SHIM" status --ns "$NS" --json | tr -d '\r' | python3 -c 'import json,sys; d=json.load(sys.stdin); g=d["guest"]["cpu"]; w=d["cpu"]; print(g["busy_pct"], g["why"], type(w["busy_pct"]).__name__)')"
+case "$cpu" in [0-9]" None int"|[0-9][0-9]" None int"|100" None int") check 0 "status --json gives WSL's and Windows' CPU (got $cpu)" ;; *) check 1 "status --json gives WSL's and Windows' CPU (got $cpu)" ;; esac
+printf '#!/bin/sh\nprintf "%%s\\n" "$@"\n' > "$WORK/args.sh"; chmod +x "$WORK/args.sh"
+BOSUN_EXE="$WORK/args.sh" "$SHIM" status --ns "$NS" | grep -q -- '--guest-cpu-pct'; [ $? = 1 ]; check $? "the text status measures no CPU, so it stays as quick as it was"
+got="$(BOSUN_EXE="$WORK/args.sh" "$SHIM" status --ns "$NS" --json | grep -A1 -- '--guest-cpu-pct' | tail -1)"
+case "$got" in [0-9]|[0-9][0-9]|100) check 0 "the shim passes its CPU figure as --guest-cpu-pct (got $got)" ;; *) check 1 "the shim passes its CPU figure as --guest-cpu-pct (got $got)" ;; esac
 got="$("$SHIM" run --ns "$NS" --min-avail-mb 0 -- bash -c 'printf "%s" "$BOSUN_EXE"')"
 [ "$got" = "$BOSUN_EXE" ]; check $? "a child inherits the explicit BOSUN_EXE"
 

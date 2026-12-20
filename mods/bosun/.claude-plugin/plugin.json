@@ -1,7 +1,7 @@
 {
   "name": "bosun",
-  "version": "0.1.0",
-  "description": "The Bosun build queue at a glance: this window's place in line, what holds the slots, and free memory on Windows and WSL.",
+  "version": "0.2.0",
+  "description": "The Bosun build queue at a glance: this window's place in line, what holds the slots, and CPU and memory bars for Windows and WSL.",
   "author": { "name": "Derick Payne" },
   "types": "./types/index.d.ts",
   "userConfig": {

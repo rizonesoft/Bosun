@@ -924,6 +924,47 @@ static void status_mod() {
     CHECK(k && (*k)["slots"].item(0)["holder"]["memory_mb"].kind == Json::Null && (*k)["slots"].item(1)["holder"]["memory_mb"].kind == Json::Null);
     CHECK(k && !(*k)["slots"].item(1)["holder"]["mine"].b && !(*k)["waiters"].item(1)["mine"].b);
     CHECK(k && (*k)["guest"].kind == Json::Null && (*k)["guest_why"].s == q.guest_why);
+
+    // CPU (2026-12-19): each side's busy percent, and while one wasn't read it is null with why, never 0.
+    CHECK(s["cpu"]["busy_pct"].kind == Json::Null && s["cpu"]["why"].s == "not read");
+    CHECK(s["guest"]["cpu"]["busy_pct"].kind == Json::Null && s["guest"]["cpu"]["why"].s == "not read");
+    dm::StatusInput c = in;
+    c.cpu_pct = 63;
+    c.guest_cpu_pct = 0;  // an idle distro is 0, a figure read
+    auto cj = json(dm::status_json(c));
+    CHECK(cj && (*cj)["cpu"]["busy_pct"].n == 63 && (*cj)["cpu"]["why"].kind == Json::Null);
+    CHECK(cj && (*cj)["guest"]["cpu"]["busy_pct"].kind == Json::Number && (*cj)["guest"]["cpu"]["busy_pct"].n == 0 && (*cj)["guest"]["cpu"]["why"].kind == Json::Null);
+    // The schema 1 fields a reader of the older document takes are all still there, with the same values.
+    CHECK(cj && (*cj)["schema_version"].n == 1 && (*cj)["memory"]["min_avail_mb"].kind == Json::Number && (*cj)["guest"]["available_mb"].n == 11572);
+    c.cpu_pct.reset();
+    c.cpu_why = "Windows' processor times can't be read (error 5)";
+    c.guest_cpu_pct.reset();
+    c.guest_cpu_why = "WSL's /proc/stat couldn't be read";
+    auto cn = json(dm::status_json(c));
+    CHECK(cn && (*cn)["cpu"]["busy_pct"].kind == Json::Null && (*cn)["cpu"]["why"].s == c.cpu_why);
+    CHECK(cn && (*cn)["guest"]["cpu"]["why"].s == c.guest_cpu_why);
+
+    // A whole percent from 0 to 100, and nothing for what is no figure.
+    CHECK(dm::cpu_percent(62.6) == std::optional<int>(63) && dm::cpu_percent(0.2) == std::optional<int>(0));
+    CHECK(dm::cpu_percent(131.0) == std::optional<int>(100));
+    CHECK(!dm::cpu_percent(-1.0) && !dm::cpu_percent(std::nan("")) && !dm::cpu_percent(INFINITY));
+    // Busy time between two GetSystemTimes readings: kernel time includes idle, so busy is kernel + user - idle.
+    dm::CpuTimes t0{1000, 3000, 500};
+    CHECK(dm::busy_between(t0, {1600, 3800, 900}) == std::optional<int>(50));  // 1200 of 1200 ticks, 600 idle
+    CHECK(dm::busy_between(t0, {1000, 3400, 600}) == std::optional<int>(100));
+    CHECK(dm::busy_between(t0, {1500, 3500, 500}) == std::optional<int>(0));   // an idle PC is 0, a figure read
+    CHECK(!dm::busy_between(t0, t0));                                           // no time went by: no figure
+    CHECK(!dm::busy_between(t0, {900, 3500, 600}));                             // counters ran backwards
+    CHECK(!dm::busy_between(t0, {2000, 3100, 500}));                            // more idle than time: not a reading
+
+    // The logger's snapshot: its CPU figure, null on a first sample, and absent from an older logger.
+    auto withCpu = dm::parse_guest_snapshot("{\"at\":\"2026-12-19T01:44:05Z\",\"interval_s\":30,\"memory\":{\"available_mb\":1,\"total_mb\":2},\"cpu\":{\"busy_pct\":41}}");
+    CHECK(withCpu && withCpu->cpu_given && withCpu->cpu_pct == std::optional<int>(41) && withCpu->interval_s == 30);
+    auto firstSample = dm::parse_guest_snapshot("{\"at\":\"2026-12-19T01:44:05Z\",\"memory\":{\"available_mb\":1,\"total_mb\":2},\"cpu\":{\"busy_pct\":null}}");
+    CHECK(firstSample && firstSample->cpu_given && !firstSample->cpu_pct);
+    CHECK(snap && !snap->cpu_given && !snap->cpu_pct);
+    auto badCpu = dm::parse_guest_snapshot("{\"at\":\"2026-12-19T01:44:05Z\",\"memory\":{\"available_mb\":1,\"total_mb\":2},\"cpu\":{\"busy_pct\":250}}");
+    CHECK(badCpu && !badCpu->cpu_given && !badCpu->cpu_pct && badCpu->available_mb == 1);  // memory still counts
 }
 
 static void jobs() {

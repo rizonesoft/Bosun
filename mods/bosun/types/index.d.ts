@@ -33,7 +33,11 @@ export type BosunSlot = {
 
 export type BosunMemory = { available_mb: number | null; total_mb: number | null; min_avail_mb: number }
 
-export type BosunGuest = { available_mb: number; total_mb: number; min_guest_mb: number; source?: 'shim' | 'snapshot' }
+// A side's CPU use as a whole percent (2026-12-19): null with why when it wasn't read. Absent from an older bosun.exe.
+// Both are busy time, as top counts it: Windows' over all its processors, the WSL VM's work included; WSL's over its own.
+export type BosunCpu = { busy_pct: number | null; why: string | null }
+
+export type BosunGuest = { available_mb: number; total_mb: number; min_guest_mb: number; source?: 'shim' | 'snapshot'; cpu?: BosunCpu }
 
 export type BosunStatus = {
   schema_version: number
@@ -42,6 +46,7 @@ export type BosunStatus = {
   slots: BosunSlot[]
   waiters: BosunWaiter[]
   memory: BosunMemory
+  cpu?: BosunCpu
   guest: BosunGuest | null
   guest_why?: string | null
   records: { readable: boolean; skipped: number; dir: string }

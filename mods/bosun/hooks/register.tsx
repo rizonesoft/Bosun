@@ -2,7 +2,8 @@
 // opened. It runs `bosun status --json` and draws what it prints: no model calls, and the logic stays in bosun.
 //
 // - A status line while this window's own job waits or runs: its place in line, what holds the slots, how long.
-// - A pane (/bosun): the running jobs with their repository and memory, the queue in order, free memory on both sides.
+// - A pane (/bosun): a Load block (CPU and memory bars for Windows and WSL, a short CPU history beside each), the
+//   running jobs with their repository and memory, and the queue in order.
 // - A notice, never a block, when a command the person's own list calls a full build or test suite starts without
 //   `bosun run`.
 //
@@ -11,7 +12,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, Timer } from 'claude-code'
 
-import type { BosunHolder, BosunStatus, BosunWaiter } from '../types'
+import type { BosunCpu, BosunHolder, BosunStatus, BosunWaiter } from '../types'
 
 const PANE = 'bosun'
 const EVERY = 5_000 // ms between reads while one is needed
@@ -76,6 +77,28 @@ const label = (job: { repo: string | null; command: string }) =>
   job.repo ? (job.repo.split(/[\\/]/).filter(Boolean).pop() ?? job.repo) : (job.command.split(' ')[0] ?? 'a job')
 const gb = (mb: number | null | undefined) => (mb == null ? '?' : `${(mb / 1024).toFixed(1)} GB`)
 
+// The Load block's limits. CPU is amber from 70% and red from 90%: past 90% no processor is left idle, so each further
+// job slows the ones already running (Bosun does not wait on CPU, so this is the person's cue), and 70% still leaves a
+// few processors for the person's own work. Memory is red below bosun's own floor, where jobs past the first wait
+// (min_avail_mb, min_guest_mb), and amber within half that floor above it.
+export const CPU_AMBER = 70
+export const CPU_RED = 90
+export const cpuColor = (pct: number) => (pct >= CPU_RED ? 'error' : pct >= CPU_AMBER ? 'warning' : 'success')
+export const memColor = (availableMb: number, floorMb: number) =>
+  availableMb < floorMb ? 'error' : availableMb < floorMb * 1.5 ? 'warning' : 'success'
+
+// A CPU figure the document gives: a number from 0 to 100, else nothing (an older bosun.exe gives no cpu at all).
+export const cpuOf = (c: BosunCpu | undefined) =>
+  c && typeof c.busy_pct === 'number' && Number.isFinite(c.busy_pct) ? Math.min(100, Math.max(0, Math.round(c.busy_pct))) : undefined
+
+// The last reads of each side's CPU as block characters, oldest first; a read with no figure is a gap.
+export const HISTORY = 20
+const BLOCKS = '\u2581\u2582\u2583\u2584\u2585\u2586\u2587\u2588'
+export const spark = (reads: readonly (number | undefined)[]) =>
+  reads.map(p => (p == null ? ' ' : BLOCKS[Math.min(BLOCKS.length - 1, Math.floor(p / (100 / BLOCKS.length)))])).join('')
+const BAR = 10 // columns of a meter: narrow enough for a side pane beside the Cadence pane
+const LABEL = 12 // columns of a row's name, so the meters line up
+
 export const holders = (s: BosunStatus): BosunHolder[] => s.slots.flatMap(slot => (slot.holder ? [slot.holder] : []))
 
 // The status line for this window's own job, or nothing when it has none.
@@ -102,6 +125,17 @@ const run = {
   ownJob: false, // the last read showed a job of this window
   timer: undefined as Timer | undefined,
   asked: 0, // reads started; a read that ends after a later one started is dropped, so an old answer never lands last
+  // Each side's last CPU reads, kept only in this window and only while the pane is open: closing it forgets them.
+  history: { windows: [] as (number | undefined)[], wsl: [] as (number | undefined)[] },
+}
+
+function remember(windows: number | undefined, wsl: number | undefined) {
+  if (!run.paneUp) return
+  for (const [side, pct] of [['windows', windows], ['wsl', wsl]] as const) {
+    const reads = run.history[side]
+    reads.push(pct)
+    if (reads.length > HISTORY) reads.splice(0, reads.length - HISTORY)
+  }
 }
 
 // What the pane and the status line read of a document, checked before it is kept: anything else is a read error.
@@ -139,6 +173,7 @@ async function read1($: EngineInterface): Promise<boolean> {
     if (ran.exitCode !== 0) throw new Error(ran.stderr.trim().slice(0, 200) || `bosun status exited ${ran.exitCode}`)
     const now: unknown = JSON.parse(ran.stdout)
     if (!readable(now)) throw new Error('bosun status printed a document this mod does not know')
+    remember(cpuOf(now.cpu), cpuOf(now.guest?.cpu))
     await update($, status, () => now)
     await update($, trouble, () => '')
     run.ownJob = holders(now).some(h => h.mine) || now.waiters.some(w => w.mine)
@@ -147,6 +182,7 @@ async function read1($: EngineInterface): Promise<boolean> {
     if (asked !== run.asked) return false
     // Never "all clear": the pane says the queue can't be read, and the status line says so while a job is ours.
     const why = String(error instanceof Error ? error.message : error).slice(0, 300)
+    remember(undefined, undefined)
     await update($, trouble, () => `The queue can't be read: ${why}`)
     $.ui.status(run.inFlight > 0 || run.ownJob ? "bosun: the queue can't be read" : undefined)
   }
@@ -223,6 +259,7 @@ export const register: Register = (on, options) => {
     const closed = await next(e)
     if (e.id !== PANE) return closed
     run.paneUp = false
+    run.history = { windows: [], wsl: [] }
     if (!needed()) stop($)
     return closed
   })
@@ -249,8 +286,47 @@ export const register: Register = (on, options) => {
     const unnamed = now.slots.filter(slot => slot.busy === true && !slot.holder)
     // Only a complete reading of the records may say nobody holds or waits.
     const whole = now.records.readable && now.records.skipped === 0
-    const sideColor = (available: number | null | undefined, floor: number) =>
-      available == null ? 'warning' : available < floor ? 'error' : 'success'
+    // One row of the Load block: its name, a meter (a level, not a task heading to done, so not Progress), and
+    // the figure in words beside it, so no reading depends on colour alone. A figure not read says so, with why.
+    const meter = (key: string, pct: number, color: string) => {
+      // Characters, not background colour: they show on a terminal without colour too.
+      const full = Math.round((pct / 100) * BAR)
+      return (
+        <Box key={`${key}-meter`}>
+          <Text color={color}>{'\u2588'.repeat(full)}</Text>
+          <Text dimColor>{'\u2591'.repeat(BAR - full)}</Text>
+        </Box>
+      )
+    }
+    const loadRow = (key: string, name: string, pct: number | undefined, color: string, tail: string, why: string) =>
+      // Keys sit on Boxes: a Text keeps none.
+      pct == null ? (
+        <Box key={key}>
+          <Text color="warning">
+            {name.padEnd(LABEL)}not read. {why}
+          </Text>
+        </Box>
+      ) : (
+        <Box key={key} flexDirection="row" gap={1}>
+          <Text>{name.padEnd(LABEL - 1)}</Text>
+          {meter(key, pct, color)}
+          <Box key={`${key}-figure`} flexDirection="row" gap={1}>
+            <Box key={`${key}-pct`}>
+              <Text color={color}>{`${pct}%`.padStart(4)}</Text>
+            </Box>
+            <Text dimColor>{tail}</Text>
+          </Box>
+        </Box>
+      )
+    const older = 'this bosun.exe is older than the CPU figure (pwsh scripts/install.ps1 puts in the new one)'
+    const cpuRow = (key: string, name: string, c: BosunCpu | undefined, history: readonly (number | undefined)[], note = '') => {
+      const pct = cpuOf(c)
+      return loadRow(key, name, pct, pct == null ? 'warning' : cpuColor(pct), `${spark(history)}${note}`, c ? (c.why ?? 'not read') : older)
+    }
+    const memRow = (key: string, name: string, available: number | null, total: number | null, floor: number) => {
+      const used = available == null || total == null || total <= 0 ? undefined : Math.round((100 * (total - available)) / total)
+      return loadRow(key, name, used, available == null ? 'warning' : memColor(available, floor), `${gb(available)} free`, 'its free memory was not read')
+    }
     const job = (j: BosunHolder | BosunWaiter, tail: string) => (
       <Text>
         <Text color={j.mine ? 'suggestion' : undefined}>{j.mine ? '> ' : '  '}</Text>
@@ -265,6 +341,24 @@ export const register: Register = (on, options) => {
     return (
       <Box flexDirection="column" gap={1}>
         {bad !== '' && <Text color="error">{bad}</Text>}
+        <Box flexDirection="column">
+          <Text bold>Load</Text>
+          {cpuRow('load-windows-cpu', 'Windows CPU', now.cpu, run.history.windows)}
+          {memRow('load-windows-mem', 'Windows mem', now.memory.available_mb, now.memory.total_mb, now.memory.min_avail_mb)}
+          {now.guest ? (
+            <Box flexDirection="column">
+              {/* From Windows, WSL's figure is its logger's average over its last sample, not a fresh reading. */}
+              {cpuRow('load-wsl-cpu', 'WSL CPU', now.guest.cpu, run.history.wsl, now.guest.source === 'snapshot' ? ' logger avg' : '')}
+              {memRow('load-wsl-mem', 'WSL mem', now.guest.available_mb, now.guest.total_mb, now.guest.min_guest_mb)}
+            </Box>
+          ) : (
+            <Box key="load-wsl"><Text color="warning">WSL: not read. {now.guest_why ?? ''}</Text></Box>
+          )}
+          <Text dimColor>
+            Windows counts WSL's work too. Jobs wait when memory is red: below {gb(now.memory.min_avail_mb)}
+            {now.guest ? ` (WSL ${gb(now.guest.min_guest_mb)})` : ''}.
+          </Text>
+        </Box>
         {!now.records.readable && <Text color="error">The queue's records can't be read ({now.records.dir}), so who holds and waits can't be named.</Text>}
         {now.records.readable && now.records.skipped > 0 && (
           <Text color="warning">{String(now.records.skipped)} of the queue's records couldn't be read, so a job may be missing below.</Text>
@@ -291,23 +385,6 @@ export const register: Register = (on, options) => {
           {now.waiters.length === 0 && whole && <Text dimColor>  Nobody waits.</Text>}
           {now.waiters.map((w, n) =>
             job(w, `${ordinal(w.place ?? n + 1)}, ${w.waiting_for === 'memory' ? 'for memory' : 'for a slot'} ${minutes(w.waited_s)}`),
-          )}
-        </Box>
-        <Box flexDirection="column">
-          <Text bold>Free memory</Text>
-          <Text>
-            <Text color={sideColor(now.memory.available_mb, now.memory.min_avail_mb)}>Windows </Text>
-            {gb(now.memory.available_mb)} of {gb(now.memory.total_mb)}
-            <Text dimColor> (jobs past the first wait below {gb(now.memory.min_avail_mb)})</Text>
-          </Text>
-          {now.guest ? (
-            <Text>
-              <Text color={sideColor(now.guest.available_mb, now.guest.min_guest_mb)}>WSL </Text>
-              {gb(now.guest.available_mb)} of {gb(now.guest.total_mb)}
-              <Text dimColor>{now.guest.source === 'snapshot' ? ' (its logger, last 90 s)' : ''}</Text>
-            </Text>
-          ) : (
-            <Text color="warning">WSL: not read. {now.guest_why ?? ''}</Text>
           )}
         </Box>
         <Box flexDirection="row" gap={1}>

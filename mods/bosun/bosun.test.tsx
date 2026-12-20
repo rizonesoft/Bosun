@@ -1,6 +1,8 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
+import { HISTORY, cpuColor, memColor, spark } from './hooks/register.js'
+
 // What `bosun status --json` printed on 2026-12-19, cut down: two slots held, one job of this window waiting second.
 const STATUS = {
   schema_version: 1,
@@ -31,7 +33,8 @@ const STATUS = {
     { pid: 2, command: 'pwsh scripts/build.ps1', repo: 'C:\\src\\Bosun', side: 'windows', started_at: '2026-12-19T01:42:00Z', state: 'live', waited_s: 93, waiting_for: 'slot', place: 2, mine: true },
   ],
   memory: { available_mb: 26899, total_mb: 65369, min_avail_mb: 6144 },
-  guest: { available_mb: 11572, total_mb: 20004, min_guest_mb: 3072, source: 'snapshot' },
+  cpu: { busy_pct: 41, why: null },
+  guest: { available_mb: 11572, total_mb: 20004, min_guest_mb: 3072, source: 'snapshot', cpu: { busy_pct: 18, why: null } },
   guest_why: null,
   records: { readable: true, skipped: 0, dir: 'C:\\x' },
 }
@@ -150,7 +153,7 @@ test('a job of this window: the status line says its place and who holds the slo
   expect(w.runs.length).toBe(reads)
 })
 
-test('the pane lists what runs with its memory, the line in order, and both sides\' memory', async ($, on) => {
+test('the pane lists what runs with its memory, the line in order, and both sides\' load', async ($, on) => {
   mock.clock(on)
   world(on, { exitCode: 0, stdout: JSON.stringify(STATUS) })
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
@@ -161,8 +164,13 @@ test('the pane lists what runs with its memory, the line in order, and both side
     expect((await ui.find({ type: 'Text', text: /cadence-commit-tree/ }))?.text).toContain('memory not read')
     expect((await ui.find({ type: 'Text', text: /^. ?Fonts|Fonts/ }))?.text).toContain('1st')
     expect((await ui.find({ type: 'Text', text: /this window/ }))?.text).toContain('2nd')
-    expect((await ui.find({ type: 'Text', text: /^Windows/ }))?.text).toContain('26.3 GB of 63.8 GB')
-    expect((await ui.find({ type: 'Text', text: /^WSL/ }))?.text).toContain('11.3 GB of 19.5 GB')
+    expect((await ui.find({ key: 'load-windows-cpu-figure' }))?.text).toContain('41%')
+    expect((await ui.find({ key: 'load-windows-mem-figure' }))?.text).toMatch(/59%.*26\.3 GB free/)
+    expect((await ui.find({ key: 'load-wsl-cpu-figure' }))?.text).toContain('18%')
+    expect((await ui.find({ key: 'load-wsl-mem-figure' }))?.text).toMatch(/42%.*11\.3 GB free/)
+    expect((await ui.find({ key: 'load-windows-cpu-meter' }))?.text).toBe('\u2588'.repeat(4) + '\u2591'.repeat(6)) // characters, so it shows without colour
+    expect((await ui.find({ key: 'load-wsl-cpu-figure' }))?.text).toContain('logger avg')
+    expect((await ui.find({ type: 'Text', text: /Jobs wait when memory is red/ }))?.text).toContain('6.0 GB (WSL 3.0 GB)')
     await ui.unmount()
   }
 })
@@ -183,7 +191,8 @@ test('WSL memory that was not read is said with why', async ($, on) => {
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   await $.command.run({ command: 'bosun', args: '' } as never)
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect((await ui.find({ type: 'Text', text: /^WSL/ }))?.text).toContain('WSL is stopped or its logger is')
+  expect((await ui.find({ key: 'load-wsl' }))?.text).toContain('WSL is stopped or its logger is')
+  expect((await ui.find({ key: 'load-windows-cpu-figure' }))?.text).toContain('41%') // Windows is still drawn
   await ui.unmount()
 })
 
@@ -269,5 +278,93 @@ test('a document missing what the pane reads is a read error, not a broken pane'
   await $.command.run({ command: 'bosun', args: '' } as never)
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect((await ui.find({ type: 'Text', text: /can't be read/ }))?.text).toContain('does not know')
+  await ui.unmount()
+})
+
+// The Load block (Heliograph 1797672624568581-05fc1b, 2026-12-19).
+
+// The colour a keyed Box's Text is drawn in: keys sit on Boxes, since a Text keeps none.
+const colorOf = async (ui: { find: (q: { key: string }) => Promise<{ children: unknown[] } | undefined> }, key: string) => {
+  const child = (await ui.find({ key }))?.children.find(c => typeof c === 'object' && c !== null) as { props?: { color?: unknown } } | undefined
+  return child?.props?.color
+}
+
+const mountWith = async ($: Parameters<Parameters<typeof test>[1]>[0], on: On, doc: unknown) => {
+  mock.clock(on)
+  world(on, { exitCode: 0, stdout: JSON.stringify(doc) })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'bosun', args: '' } as never)
+  return $.ui.mount({ ...PANE, surface: 'terminal' })
+}
+
+test('a CPU figure that was not read is said with why, never drawn as 0%', async ($, on) => {
+  const ui = await mountWith($, on, {
+    ...STATUS,
+    cpu: { busy_pct: null, why: "Windows' processor times can't be read (error 5)" },
+    guest: { ...STATUS.guest, cpu: { busy_pct: null, why: "WSL's /proc/stat couldn't be read" } },
+  })
+  expect((await ui.find({ key: 'load-windows-cpu' }))?.text).toContain("not read. Windows' processor times can't be read (error 5)")
+  expect((await ui.find({ key: 'load-wsl-cpu' }))?.text).toContain("not read. WSL's /proc/stat couldn't be read")
+  expect(await ui.find({ key: 'load-windows-cpu-figure' })).toBeUndefined()
+  expect((await ui.find({ key: 'load-windows-mem-figure' }))?.text).toContain('26.3 GB free') // memory is still drawn
+  await ui.unmount()
+})
+
+test('an older bosun.exe with no CPU fields still draws the pane, and says why CPU is missing', async ($, on) => {
+  const { cpu: _cpu, ...noCpu } = STATUS
+  const ui = await mountWith($, on, { ...noCpu, guest: { available_mb: 11572, total_mb: 20004, min_guest_mb: 3072, source: 'shim' } })
+  expect((await ui.find({ key: 'load-windows-cpu' }))?.text).toContain('older than the CPU figure')
+  expect((await ui.find({ key: 'load-wsl-cpu' }))?.text).toContain('older than the CPU figure')
+  expect((await ui.find({ key: 'load-wsl-mem-figure' }))?.text).toContain('11.3 GB free')
+  expect((await ui.find({ type: 'Text', text: /Lighthouse/ }))?.text).toContain('0.3 GB')
+  await ui.unmount()
+})
+
+test('the colours turn at the limits: CPU amber at 70% and red at 90%, memory red below its floor', async ($, on) => {
+  expect([0, 69, 70, 89, 90, 100].map(cpuColor)).toEqual(['success', 'success', 'warning', 'warning', 'error', 'error'])
+  expect(memColor(6143, 6144)).toBe('error')
+  expect(memColor(6144, 6144)).toBe('warning')
+  expect(memColor(9215, 6144)).toBe('warning')
+  expect(memColor(9216, 6144)).toBe('success')
+  // Drawn: Windows CPU at 90% and Windows memory just under its floor are red; WSL at 70% is amber.
+  const ui = await mountWith($, on, {
+    ...STATUS,
+    cpu: { busy_pct: 90, why: null },
+    memory: { available_mb: 6143, total_mb: 65369, min_avail_mb: 6144 },
+    guest: { ...STATUS.guest, cpu: { busy_pct: 70, why: null } },
+  })
+  expect(await colorOf(ui, 'load-windows-cpu-pct')).toBe('error')
+  expect(await colorOf(ui, 'load-windows-cpu-meter')).toBe('error')
+  expect(await colorOf(ui, 'load-windows-mem-pct')).toBe('error')
+  expect(await colorOf(ui, 'load-wsl-cpu-pct')).toBe('warning')
+  expect(await colorOf(ui, 'load-wsl-mem-pct')).toBe('success')
+  await ui.unmount()
+})
+
+test('each CPU bar keeps its last reads as a moving history while the pane is open, and none while it is not', async ($, on) => {
+  expect(spark([0, 50, 100, undefined, 99])).toBe('\u2581\u2585\u2588 \u2588')
+  const clock = mock.clock(on)
+  let pct = 0
+  // A job of this window keeps the reads going with no pane open: those reads are not kept as history.
+  const job = { ...STATUS.waiters[1], mine: true }
+  world(on, () => ({ exitCode: 0, stdout: JSON.stringify({ ...STATUS, waiters: [job], cpu: { busy_pct: pct, why: null } }) }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'Bash', command: 'bosun run -- pwsh scripts/build.ps1', run_in_background: true })
+  pct = 100
+  for (let n = 0; n < 6; n++) await clock.advance(5_000)
+  pct = 0
+  await $.command.run({ command: 'bosun', args: '' } as never)
+  let ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const first = ((await ui.find({ key: 'load-windows-cpu-figure' }))?.text ?? '').replace(/^.*%\s*/, '')
+  expect(first).not.toContain('\u2588') // nothing of the closed-pane reads at 100%
+  await ui.unmount()
+  for (let n = 0; n < HISTORY + 5; n++) {
+    pct = n % 2 ? 100 : 0
+    await clock.advance(5_000)
+  }
+  ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const line = ((await ui.find({ key: 'load-windows-cpu-figure' }))?.text ?? '').replace(/^.*%\s*/, '')
+  expect(line.length).toBe(HISTORY) // only the last reads, however long the pane stays open
+  expect(line).toMatch(/^[\u2581\u2588]+$/)
   await ui.unmount()
 })

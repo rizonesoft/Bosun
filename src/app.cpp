@@ -87,6 +87,10 @@ struct Options {
     bool or_skip = false;  // run: at max_wait, exit 75 instead of starting anyway; the memory floor holds for slot 0 too
     // The WSL shim's own figures for status --json (D01 T01 §3), and its guest floor for a job's record.
     std::optional<uint64_t> guest_avail_mb, guest_total_mb, min_guest_mb;
+    // And WSL's CPU use the shim measured (2026-12-19): a percent, or `none` with the shim unable to read /proc/stat;
+    // given neither, the shim is older than the figure.
+    std::optional<int> guest_cpu_pct;
+    bool guest_cpu_none = false;
     std::wstring wsl_logger;
     // When the WSL shim began, in ms since 1970: acquire starts through interop up to a second later, and that much of
     // the job's wait would otherwise be missing from its line.
@@ -142,6 +146,11 @@ bool parse_flags(const std::vector<std::wstring>& args, Options& o) {
         else if (a == L"--interval") { if (!count(1, 86400, o.interval_s)) return false; }
         else if (a == L"--guest-avail-mb") { if (!count(0, dm::kMaxQuantity, guest)) return false; o.guest_avail_mb = guest; }
         else if (a == L"--guest-total-mb") { if (!count(0, dm::kMaxQuantity, guest)) return false; o.guest_total_mb = guest; }
+        else if (a == L"--guest-cpu-pct") {
+            if (v == L"none") o.guest_cpu_none = true;
+            else if (!count(0, 100, guest)) return false;
+            else o.guest_cpu_pct = static_cast<int>(guest);
+        }
         else if (a == L"--min-guest-mb") { if (!count(0, dm::kMaxQuantity, guest)) return false; o.min_guest_mb = guest; o.limit_flags["min_guest_mb"] = guest; }
         else if (a == L"--queued-at-ms") { if (!count(0, UINT64_MAX, guest)) return false; o.queued_at_ms = guest; }
         else if (a == L"--guest-pid") { if (!count(1, INT32_MAX, guest)) return false; o.guest_pid = static_cast<int64_t>(guest); }
@@ -851,7 +860,49 @@ int cmd_acquire(const Options& o) {
 
 void fill_status_extras(dm::StatusInput& in, const Options& o);
 
+// The PC's CPU use: the share of its processors' time that was busy (GetSystemTimes), the measure top gives inside WSL.
+// With Hyper-V's root scheduler (the default since Windows 10 1803) the WSL VM's processors run as threads of Windows,
+// so this counts WSL's work too: on 2026-12-19 it stayed within 2 points of the hypervisor's own run time with WSL busy.
+// Task Manager shows Processor Utility instead, which reads higher while cores boost past base speed. Utility comes only
+// through a performance counter, and opening one costs about 300 ms of processor time in each new process, more than a
+// read every 5 s should spend. A rate needs two readings: the first is taken as status starts and the second once
+// kCpuSampleMs have gone, so the rest of status fills the wait. Nothing polls between calls.
+class CpuSample {
+public:
+    static constexpr ULONGLONG kCpuSampleMs = 250;
+    CpuSample() : read_(times(first_)), started_(GetTickCount64()) {}
+    // The figure, or nothing with why.
+    std::optional<int> finish(std::string& why) {
+        dm::CpuTimes last;
+        if (read_) {
+            ULONGLONG gone = GetTickCount64() - started_;
+            if (gone < kCpuSampleMs) Sleep(static_cast<DWORD>(kCpuSampleMs - gone));
+        }
+        if (!read_ || !times(last)) {
+            why = "Windows' processor times can't be read (error " + std::to_string(GetLastError()) + ")";
+            return std::nullopt;
+        }
+        auto pct = dm::busy_between(first_, last);
+        if (!pct) why = "Windows' processor times didn't move between two readings";
+        return pct;
+    }
+
+private:
+    static bool times(dm::CpuTimes& out) {
+        FILETIME idle{}, kernel{}, user{};
+        if (!GetSystemTimes(&idle, &kernel, &user)) return false;
+        auto v = [](const FILETIME& f) { return (uint64_t{f.dwHighDateTime} << 32) | f.dwLowDateTime; };
+        out = dm::CpuTimes{v(idle), v(kernel), v(user)};
+        return true;
+    }
+    dm::CpuTimes first_;
+    bool read_;
+    ULONGLONG started_;
+};
 int cmd_status(const Options& o) {
+    // Only the JSON reader draws CPU: the text status stays as quick as it was.
+    std::optional<CpuSample> cpu;
+    if (o.json) cpu.emplace();
     // Stale waiters go; holders' records are only ever their holders' to change. A folder that can't be read is said,
     // never shown as an empty queue.
     RecordsPass pass = sweep_records(o);
@@ -907,6 +958,7 @@ int cmd_status(const Options& o) {
         in.windows_logger = logger_says;
         if (!o.wsl_logger.empty()) in.wsl_logger = o.wsl_logger == L"running" ? "running" : o.wsl_logger == L"stopped" ? "not running" : "unknown";
         fill_status_extras(in, o);
+        in.cpu_pct = cpu->finish(in.cpu_why);
         std::cout << dm::status_json(in) << "\n";
         return 0;
     }
@@ -1578,6 +1630,9 @@ void fill_status_extras(dm::StatusInput& in, const Options& o) {
 
     if (in.guest) {
         in.guest_source = "shim";
+        in.guest_cpu_pct = o.guest_cpu_pct;
+        if (o.guest_cpu_none) in.guest_cpu_why = "WSL's /proc/stat couldn't be read";
+        else if (!o.guest_cpu_pct) in.guest_cpu_why = "this WSL shim is older than the CPU figure (wsl/install.sh puts in the new one)";
         return;
     }
     fs::path snapshot = logs / L"current-wsl.json";
@@ -1597,6 +1652,9 @@ void fill_status_extras(dm::StatusInput& in, const Options& o) {
     }
     in.guest = dm::GuestFigures{snap->available_mb, snap->total_mb, o.min_guest_mb.value_or(0)};
     in.guest_source = "snapshot";
+    in.guest_cpu_pct = snap->cpu_pct;
+    if (!snap->cpu_given) in.guest_cpu_why = "WSL's logger is older than the CPU figure (wsl/install.sh puts in the new one)";
+    else if (!snap->cpu_pct) in.guest_cpu_why = "WSL's logger has taken one sample so far, and CPU use needs two";
 }
 
 // A small file's text, or nothing with why. A file that went while it was read is `gone`, not a fault.

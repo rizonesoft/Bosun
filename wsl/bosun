@@ -30,6 +30,19 @@ whole() {
   printf -v "$1" '%s' "$v"
 }
 guest_total_mb() { awk '/^MemTotal:/ {print int($2/1024)}' /proc/meminfo; }
+# The distro's CPU use as a whole percent of its processors, over a quarter second (two reads of /proc/stat's first
+# line, busy being all but idle and iowait, as top counts it), or `none` when it can't be read: never 0 for unknown.
+guest_cpu_pct() {
+  local a b
+  a="$(head -n 1 /proc/stat 2>/dev/null)" && sleep 0.25 && b="$(head -n 1 /proc/stat 2>/dev/null)" || { echo none; return; }
+  awk -v a="$a" -v b="$b" 'BEGIN {
+    if (split(a, x, " ") < 9 || split(b, y, " ") < 9 || x[1] != "cpu" || y[1] != "cpu") { print "none"; exit }
+    for (i = 2; i <= 9; i++) total += y[i] - x[i]
+    busy = total - (y[5] - x[5]) - (y[6] - x[6])
+    if (total <= 0 || busy < 0) { print "none"; exit }
+    p = int(100 * busy / total + 0.5); print (p > 100 ? 100 : p)
+  }'
+}
 
 # A limit from a Linux variable ($1), printed as plain decimal when it is a whole number from $2 to $3; a bad one is
 # said and skipped, so that one limit falls back to config.json or its default (D01 T01 §5), as bosun.exe does.
@@ -93,6 +106,8 @@ wsl_logger() {
 if [ "${1:-}" = "status" ]; then
   shift
   [ -n "$MIN_GUEST_MB" ] && args+=(--min-guest-mb "$MIN_GUEST_MB")  # else bosun.exe takes it from config.json
+  # CPU only for the JSON reader (the Claude Code mod), so the text status stays as quick as it was.
+  for a in "$@"; do [ "$a" = "--json" ] && args+=(--guest-cpu-pct "$(guest_cpu_pct)") && break; done
   exec "$EXE" status "${args[@]}" --guest-avail-mb "$(guest_avail_mb)" --guest-total-mb "$(guest_total_mb)" \
     --wsl-logger "$(wsl_logger)" "$@"
 fi

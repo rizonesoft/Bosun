@@ -127,6 +127,44 @@ class Snapshot(unittest.TestCase):
         self.assertEqual(doc["processes"], [{"name": "cc1plus", "processes": 4, "private_mb": 3072, "rss_mb": 2048},
                                             {"name": "make", "processes": 1, "private_mb": 1, "rss_mb": 2}])
         self.assertIs(doc["history_written"], True)
+        self.assertEqual(doc["cpu"], {"busy_pct": None})  # no figure given: not measured, never 0
+
+    def test_cpu_use_is_the_change_between_two_samples(self):
+        """CPU in the snapshot (2026-12-19): busy is all but idle and iowait, as top counts it; unread is None."""
+        stat = os.path.join(self.dir, "stat")
+
+        def write(user, idle, iowait):
+            with open(stat, "w", encoding="ascii") as f:
+                # user nice system idle iowait irq softirq steal guest guest_nice
+                f.write(f"cpu  {user} 0 0 {idle} {iowait} 0 0 0 {user} 0\ncpu0 1 2 3 4 5 6 7 8 9 10\n")
+
+        write(100, 1000, 50)
+        before = dl.cpu_times(stat)
+        self.assertEqual(before, (100, 1150))  # guest time is inside user, so it is not counted twice
+        write(400, 1600, 50)  # 300 busy ticks of 900
+        after = dl.cpu_times(stat)
+        self.assertEqual(dl.busy_pct(before, after), 33)
+        self.assertEqual(dl.busy_pct(after, after), None)  # no time went by: no figure
+        self.assertEqual(dl.busy_pct(None, after), None)  # a first sample has nothing to compare
+        self.assertIsNone(dl.cpu_times(os.path.join(self.dir, "missing")))
+        with open(stat, "w", encoding="ascii") as f:
+            f.write("intr 1 2 3\n")
+        self.assertIsNone(dl.cpu_times(stat))
+        doc = json.loads(dl.snapshot_json("2026-12-19T09:00:05Z", 30, {"available_mb": 1, "total_mb": 2}, [], [], cpu_pct=33))
+        self.assertEqual(doc["cpu"], {"busy_pct": 33})
+
+    def test_the_logger_writes_cpu_from_its_second_sample(self):
+        dl._last_cpu["times"] = None
+        with contextlib.redirect_stderr(io.StringIO()):
+            dl.sample(self.dir, {}, interval=5)
+            with open(self.path(), encoding="utf-8") as f:
+                self.assertIsNone(json.load(f)["cpu"]["busy_pct"])
+            time.sleep(0.2)
+            dl.sample(self.dir, {}, interval=5)
+        with open(self.path(), encoding="utf-8") as f:
+            pct = json.load(f)["cpu"]["busy_pct"]
+        self.assertIsInstance(pct, int)
+        self.assertTrue(0 <= pct <= 100)
 
     def test_a_history_that_cant_be_written_still_gives_a_snapshot_and_sampling_goes_on(self):
         csv = os.path.join(self.dir, "wsl-" + datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d") + ".csv")

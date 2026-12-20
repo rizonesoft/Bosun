@@ -1100,7 +1100,33 @@ inline std::optional<GuestJobs> parse_guest_jobs(const std::string& text) {
 struct GuestSnapshot {
     std::string at;
     uint64_t available_mb = 0, total_mb = 0;
+    // The distro's CPU use over the logger's last interval (2026-12-19): null on its first sample, and `cpu_given` false
+    // when the logger is older than the figure, so the reader can say which.
+    std::optional<int> cpu_pct;
+    bool cpu_given = false;
+    int64_t interval_s = 0;
 };
+
+// A CPU figure as status gives it: a whole percent from 0 to 100; a value that is no number, or below 0, was not read.
+inline std::optional<int> cpu_percent(double value) {
+    if (!(value >= 0) || !std::isfinite(value)) return std::nullopt;
+    if (value > 100) value = 100;
+    return static_cast<int>(value + 0.5);
+}
+
+// Windows' processor time so far, as GetSystemTimes gives it in 100 ns units: kernel time includes idle time.
+struct CpuTimes {
+    uint64_t idle = 0, kernel = 0, user = 0;
+};
+
+// The share of the processors' time that was busy between two readings, as a whole percent; nothing when no time went
+// by or the counters ran backwards, since not measured is not 0.
+inline std::optional<int> busy_between(const CpuTimes& a, const CpuTimes& b) {
+    if (b.idle < a.idle || b.kernel < a.kernel || b.user < a.user) return std::nullopt;
+    uint64_t total = (b.kernel - a.kernel) + (b.user - a.user), idle = b.idle - a.idle;
+    if (total == 0 || idle > total) return std::nullopt;
+    return cpu_percent(100.0 * static_cast<double>(total - idle) / static_cast<double>(total));
+}
 
 inline std::optional<GuestSnapshot> parse_guest_snapshot(const std::string& text) {
     auto top = parse_flat_object(text, false, true);
@@ -1114,7 +1140,22 @@ inline std::optional<GuestSnapshot> parse_guest_snapshot(const std::string& text
     auto avail = m->find("available_mb"), total = m->find("total_mb");
     if (avail == m->end() || avail->second.kind != FlatValue::Integer || avail->second.negative) return std::nullopt;
     if (total == m->end() || total->second.kind != FlatValue::Integer || total->second.negative) return std::nullopt;
-    return GuestSnapshot{at->second.text, avail->second.magnitude, total->second.magnitude};
+    GuestSnapshot snap{at->second.text, avail->second.magnitude, total->second.magnitude};
+    auto interval = top->find("interval_s");
+    if (interval != top->end() && interval->second.kind == FlatValue::Integer && !interval->second.negative) snap.interval_s = interval->second.number;
+    // A cpu object it can't read is no figure, never a broken snapshot: memory still counts.
+    auto cpu = top->find("cpu");
+    if (cpu != top->end() && cpu->second.kind == FlatValue::Nested) {
+        if (auto c = parse_flat_object(cpu->second.text, false, true)) {
+            auto busy = c->find("busy_pct");
+            if (busy != c->end() && busy->second.kind == FlatValue::Null) snap.cpu_given = true;
+            else if (busy != c->end() && busy->second.kind == FlatValue::Integer && !busy->second.negative && busy->second.magnitude <= 100) {
+                snap.cpu_given = true;
+                snap.cpu_pct = static_cast<int>(busy->second.magnitude);
+            }
+        }
+    }
+    return snap;
 }
 
 struct StatusInput {
@@ -1132,6 +1173,9 @@ struct StatusInput {
     std::optional<GuestFigures> guest;      // the WSL shim's figures, or the WSL logger's fresh snapshot from Windows
     std::string guest_source;               // "shim" or "snapshot" while guest is set
     std::string guest_why;                  // why there are no guest figures, while there are none
+    // The PC's CPU use, Task Manager's figure (2026-12-19), and WSL's over its own processors; each with why while null.
+    std::optional<int> cpu_pct, guest_cpu_pct;
+    std::string cpu_why, guest_cpu_why;
     std::string windows_logger = "not running";  // dm::logger_state
     std::optional<std::string> wsl_logger;  // "running", "not running" or "unknown"; none from a Windows call
     // The caller's own Claude Code session (its CLAUDE_CODE_SESSION_ID), so each job it started is marked as its own.
@@ -1263,10 +1307,24 @@ inline std::string status_json(const StatusInput& in) {
     mb(in.available_mb);
     o << ",\"total_mb\":";
     mb(in.total_mb);
-    o << ",\"min_avail_mb\":" << in.min_avail_mb << "},\"guest\":";
-    if (in.guest)
+    // A figure not read is null with why, never 0: 0% busy would read as an idle machine.
+    auto cpu = [&](const std::optional<int>& pct, const std::string& why) {
+        o << "\"busy_pct\":";
+        if (pct) o << *pct;
+        else o << "null";
+        o << ",\"why\":";
+        if (!pct) o << "\"" << json_escape(why.empty() ? std::string("not read") : why) << "\"";
+        else o << "null";
+    };
+    o << ",\"min_avail_mb\":" << in.min_avail_mb << "},\"cpu\":{";
+    cpu(in.cpu_pct, in.cpu_why);
+    o << "},\"guest\":";
+    if (in.guest) {
         o << "{\"available_mb\":" << in.guest->available_mb << ",\"total_mb\":" << in.guest->total_mb << ",\"min_guest_mb\":" << in.guest->min_guest_mb
-          << ",\"source\":\"" << json_escape(in.guest_source) << "\"}";
+          << ",\"source\":\"" << json_escape(in.guest_source) << "\",\"cpu\":{";
+        cpu(in.guest_cpu_pct, in.guest_cpu_why);
+        o << "}}";
+    }
     else o << "null";
     // Why WSL's memory is not given, so a reader never takes its absence for plenty.
     o << ",\"guest_why\":";

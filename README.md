@@ -35,7 +35,7 @@ Several repos and agent sessions can share a machine until their builds overlap.
 | WSL shim and `bosun-log` user service | Working |
 | Bosun Panel, the desktop control panel | Built from source and in use; `todo/implementation-plan.md` lists what is left |
 | `bosun instances`, every agent, editor and job by repo | Working; run `pwsh scripts/install-editor-extension.ps1` once so each VS Code window is placed in its own repo (`editors/bosun-windows/README.md`) |
-| The Claude Code mod: this window's place in line, the queue and free memory in a pane | Working; install it with the lines below, and see `mods/bosun/README.md` |
+| The Claude Code mod: this window's place in line, the queue, and CPU and memory bars in a pane | Working; install it with the lines below, and see `mods/bosun/README.md` |
 
 There are no releases yet, so you build from source.
 
@@ -52,7 +52,7 @@ bosun report --days 7
 
 Sessions and editors stay open as normal. Only commands wrapped in `bosun run` queue. Do not wrap dev servers or watchers, because they would hold a slot for as long as they run.
 
-`bosun status --json` prints the whole queue as one JSON object: each slot's job with its repository, time and memory (`memory_mb`, null when it can't be read), the waiting jobs in order (`place`), and free memory on Windows and in WSL. From Windows, WSL's memory comes from its logger's last snapshot, read only while fresh; when there is none, `guest_why` says why. A job started from a Claude Code window keeps that window's session id, and `status --json` asked from the same window marks the job `"mine": true`.
+`bosun status --json` prints the whole queue as one JSON object: each slot's job with its repository, time and memory (`memory_mb`, null when it can't be read), the waiting jobs in order (`place`), and free memory on Windows and in WSL. From Windows, WSL's memory comes from its logger's last snapshot, read only while fresh; when there is none, `guest_why` says why. `cpu.busy_pct` is the share of the PC's processor time that was busy (the WSL VM's work included; Task Manager's Utility reads higher while cores boost), and `guest.cpu.busy_pct` is WSL's over its own processors; a figure not read is null, with `why`. A job started from a Claude Code window keeps that window's session id, and `status --json` asked from the same window marks the job `"mine": true`.
 
 ### How do I see the queue in Claude Code?
 
