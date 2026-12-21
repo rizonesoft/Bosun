@@ -102,19 +102,20 @@ const LABEL = 12 // columns of a row's name, so the meters line up
 export const holders = (s: BosunStatus): BosunHolder[] => s.slots.flatMap(slot => (slot.holder ? [slot.holder] : []))
 
 // The status line for this window's own job, or nothing when it has none.
+// Claude Code puts the plugin's name in front of it (`bosun: ...`), so the text never repeats it.
 export function lineFor(s: BosunStatus): string | undefined {
   const held = holders(s)
   const mine = held.find(h => h.mine)
   if (mine)
     return mine.phase === 'running'
-      ? `bosun: running in slot ${mine.slot} for ${minutes(mine.running_s)}`
-      : `bosun: slot ${mine.slot} taken, ${mine.phase ?? 'starting'}`
+      ? `running in slot ${mine.slot} for ${minutes(mine.running_s)}`
+      : `slot ${mine.slot} taken, ${mine.phase ?? 'starting'}`
   const waiting = s.waiters.find(w => w.mine)
   if (!waiting) return undefined
   const place = waiting.place ?? s.waiters.indexOf(waiting) + 1
   const why = waiting.waiting_for === 'memory' ? 'waiting for memory' : `${ordinal(place)} in line`
   const by = held.length ? `; slots held by ${held.map(h => `${label(h)} ${minutes(h.running_s ?? h.waited_s)}`).join(', ')}` : ''
-  return `bosun: ${why} for ${minutes(waiting.waited_s)}${by}`
+  return `${why} for ${minutes(waiting.waited_s)}${by}`
 }
 
 // This window's state, the module's own: a reload starts it over, and session.start reads the pane back.
@@ -184,7 +185,7 @@ async function read1($: EngineInterface): Promise<boolean> {
     const why = String(error instanceof Error ? error.message : error).slice(0, 300)
     remember(undefined, undefined)
     await update($, trouble, () => `The queue can't be read: ${why}`)
-    $.ui.status(run.inFlight > 0 || run.ownJob ? "bosun: the queue can't be read" : undefined)
+    $.ui.status(run.inFlight > 0 || run.ownJob ? "the queue can't be read" : undefined)
   }
   return true
 }
@@ -226,7 +227,7 @@ export const register: Register = (on, options) => {
         // Each part of the line on its own: `bosun run -- a && cmake --build` still runs its second part unqueued.
         const found = heavyIn(line, heavy)
         if (found)
-          $.ui.toast(`bosun: "${found}" is a full build or test suite in your list. Run it as \`bosun run -- ...\` so it waits for a slot.`, {
+          $.ui.toast(`"${found}" is a full build or test suite in your list. Run it as \`bosun run -- ...\` so it waits for a slot.`, {
             timeoutMs: 10_000,
           })
       } catch {

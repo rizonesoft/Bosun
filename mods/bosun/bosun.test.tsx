@@ -118,6 +118,7 @@ test('a full build without bosun run gets a notice and still runs; one through b
   expect(ran.deny).toBeUndefined()
   expect(w.toasts.length).toBe(1)
   expect(w.toasts[0]).toContain('cmake --build')
+  expect(w.toasts[0]).not.toMatch(/^bosun:/) // Claude Code heads it with the plugin's name
   await $.tool.call({ tool: 'Bash', command: 'git status && ls' })
   await $.tool.call({ tool: 'Bash', command: 'bosun run -- cmake --build build' })
   expect(w.toasts.length).toBe(1)
@@ -143,7 +144,7 @@ test('a job of this window: the status line says its place and who holds the slo
   await $.tool.call({ tool: 'Bash', command: 'bosun run -- pwsh scripts/build.ps1', run_in_background: true })
   await clock.settle()
   expect(w.runs.some(argv => argv.join(' ') === 'bosun status --json')).toBe(true)
-  expect(w.lines.at(-1)).toBe('bosun: 2nd in line for 1m; slots held by Lighthouse 20m, cadence-commit-tree 42s')
+  expect(w.lines.at(-1)).toBe('2nd in line for 1m; slots held by Lighthouse 20m, cadence-commit-tree 42s')
   // The job leaves the queue: the line clears and the reads stop.
   answer = JSON.stringify({ ...STATUS, waiters: [] })
   await clock.advance(5_000)
