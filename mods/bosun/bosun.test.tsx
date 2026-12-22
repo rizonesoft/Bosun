@@ -113,7 +113,6 @@ test('a full build without bosun run gets a notice and still runs; one through b
   const w = world(on, { exitCode: 0, stdout: JSON.stringify(STATUS) })
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   expect(w.registered).toEqual(['bosun'])
-  expect(w.runs).toEqual([]) // nothing is read while no pane is open and no job of this window is known
   const ran = await $.tool.call({ tool: 'Bash', command: 'cd build && FOO=1 cmake --build . --config Release' })
   expect(ran.deny).toBeUndefined()
   expect(w.toasts.length).toBe(1)
@@ -136,7 +135,7 @@ test('the person\'s own list decides what a full build is', { options: { heavy_c
   expect(w.toasts.length).toBe(1)
 })
 
-test('a job of this window: the status line says its place and who holds the slots, and reading stops after', async ($, on) => {
+test('a job of this window: the status line says its place and who holds the slots, then the queue, read less often', async ($, on) => {
   const clock = mock.clock(on)
   let answer = JSON.stringify(STATUS)
   const w = world(on, () => ({ exitCode: 0, stdout: answer }))
@@ -145,13 +144,50 @@ test('a job of this window: the status line says its place and who holds the slo
   await clock.settle()
   expect(w.runs.some(argv => argv.join(' ') === 'bosun status --json')).toBe(true)
   expect(w.lines.at(-1)).toBe('2nd in line for 1m; slots held by Lighthouse 20m, cadence-commit-tree 42s')
-  // The job leaves the queue: the line clears and the reads stop.
+  // The job leaves the queue: the line shows the queue itself, and the reads slow to one in 30 s.
   answer = JSON.stringify({ ...STATUS, waiters: [] })
   await clock.advance(5_000)
-  expect(w.lines.at(-1)).toBeUndefined()
+  expect(w.lines.at(-1)).toBe('2 of 2 slots busy: Lighthouse 20m, cadence-commit-tree 42s')
   const reads = w.runs.length
   await clock.advance(60_000)
-  expect(w.runs.length).toBe(reads)
+  expect(w.runs.length).toBe(reads + 2)
+})
+
+test('a window with no job of its own shows the queue from its start, and never calls an unread one free', async ($, on) => {
+  const clock = mock.clock(on)
+  const others = STATUS.waiters.map(job => ({ ...job, mine: false }))
+  let answer = JSON.stringify({ ...STATUS, waiters: others })
+  const w = world(on, () => ({ exitCode: 0, stdout: answer }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await clock.settle()
+  expect(w.lines.at(-1)).toBe('2 of 2 slots busy: Lighthouse 20m, cadence-commit-tree 42s; 2 waiting')
+  const next = async (document: unknown) => {
+    answer = JSON.stringify(document)
+    await clock.advance(30_000)
+    return w.lines.at(-1)
+  }
+  const free = STATUS.slots.map(slot => ({ ...slot, busy: false, holder: null }))
+  expect(await next({ ...STATUS, slots: free, waiters: [] })).toBe('queue free')
+  expect(await next({ ...STATUS, slots: [{ ...free[0], busy: null }, free[1]], waiters: [] })).toBe("no slot known to be busy; part of it can't be read")
+  expect(await next({ ...STATUS, slots: free, waiters: [], records: { ...STATUS.records, skipped: 1 } })).not.toContain('free')
+  expect(await next({ ...STATUS, slots: [...free, { ...free[0], index: 2, above_limit: true, busy: null }], waiters: [] })).not.toContain('free')
+  expect(await next({ ...STATUS, slots: free, waiters: others.slice(0, 1) })).toBe('no slot busy; 1 waiting')
+  expect(await next({})).toBe("the queue can't be read")
+})
+
+test('reads slower than their pace still land', async ($, on) => {
+  const clock = mock.clock(on)
+  const waiting: ((a: Answer) => void)[] = []
+  const w = world(on, () => new Promise<Answer>(done => waiting.push(done)))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  void $.tool.call({ tool: 'Bash', command: 'bosun run -- pwsh scripts/build.ps1', run_in_background: true })
+  await clock.settle()
+  const asked = waiting.length
+  await clock.advance(8_000)
+  expect(waiting.length).toBe(asked) // the tick at 5 s waited
+  waiting.forEach(done => done({ exitCode: 0, stdout: JSON.stringify(STATUS) }))
+  await clock.settle()
+  expect(w.lines.at(-1)).toContain('2nd in line')
 })
 
 test('the pane lists what runs with its memory, the line in order, and both sides\' load', async ($, on) => {
@@ -227,10 +263,11 @@ test('an older read that ends last does not undo a newer one', async ($, on) => 
   void $.tool.call({ tool: 'Bash', command: 'bosun run -- pwsh scripts/build.ps1', run_in_background: true })
   await clock.settle()
   await clock.advance(5_000)
-  expect(w.lines.at(-1)).toBeUndefined()
+  const now = '2 of 2 slots busy: Lighthouse 20m, cadence-commit-tree 42s'
+  expect(w.lines.at(-1)).toBe(now)
   release({ exitCode: 0, stdout: JSON.stringify(STATUS) }) // the old answer: this window's job second in line
   await clock.settle()
-  expect(w.lines.every(line => line === undefined)).toBe(true)
+  expect(w.lines.every(line => line === now)).toBe(true)
 })
 
 test('a bosun run call that fails or is cancelled leaves nothing behind', { }, async ($, on) => {
@@ -241,24 +278,27 @@ test('a bosun run call that fails or is cancelled leaves nothing behind', { }, a
   expect(ran).toBeDefined()
 })
 
-test('a pane still waiting for room reads nothing until it is drawn', async ($, on) => {
-  mock.clock(on)
-  const w = world(on, { exitCode: 0, stdout: JSON.stringify(STATUS) }, {}, { placed: false })
+test('a pane still waiting for room is not read for until it is drawn', async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on, { exitCode: 0, stdout: JSON.stringify({ ...STATUS, waiters: [] }) }, {}, { placed: false })
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   await $.command.run({ command: 'bosun', args: '' } as never)
-  expect(w.runs).toEqual([])
+  await clock.advance(20_000)
+  expect(w.runs.length).toBe(1) // the status line's own first read, at its slow pace
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await clock.advance(10_000)
   await ui.unmount()
-  expect(w.runs.length).toBeGreaterThan(0)
+  expect(w.runs.length).toBeGreaterThan(2)
 })
 
 test('words inside quotes are not commands', async ($, on) => {
-  mock.clock(on)
-  const w = world(on, { exitCode: 0, stdout: JSON.stringify(STATUS) })
+  const clock = mock.clock(on)
+  const w = world(on, { exitCode: 0, stdout: JSON.stringify({ ...STATUS, waiters: [] }) })
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   await $.tool.call({ tool: 'Bash', command: 'rg "wrap bosun run commands" README.md' })
   await $.tool.call({ tool: 'Bash', command: 'echo "Usage: configure && cmake --build build"' })
-  expect(w.runs).toEqual([])
+  await clock.advance(20_000)
+  expect(w.runs.length).toBe(1) // neither line quickened the reads
   expect(w.toasts).toEqual([])
 })
 

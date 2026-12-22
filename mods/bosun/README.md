@@ -4,7 +4,7 @@ The build queue at a glance in a Claude Code window, on Windows and in WSL. It r
 
 ## What does it show?
 
-- **A status line** while this window's own job waits or runs: its place in line and how long it has waited, then which repositories hold the slots and for how long. A job counts as the window's own when the window started it: `bosun run` keeps the Claude Code session id (`CLAUDE_CODE_SESSION_ID`) in the job's record, and `status --json` marks that session's jobs `"mine": true`.
+- **A status line** in every window. With no job of its own it shows the queue: how many slots are busy, for which repositories and how long, and how many jobs wait, or `queue free`. While this window's own job waits or runs, it shows that first: its place in line and how long it has waited, then which repositories hold the slots and for how long. A job counts as the window's own when the window started it: `bosun run` keeps the Claude Code session id (`CLAUDE_CODE_SESSION_ID`) in the job's record, and `status --json` marks that session's jobs `"mine": true`.
 - **A pane**, opened with `/bosun`. It opens on a **Load** block: a bar each for Windows CPU, Windows memory, WSL CPU and WSL memory, with the percent used and, for memory, the GB free. Beside each CPU bar is a short history of its last 20 reads, kept in this window only while the pane is open. Below it are the running jobs with their repository, slot, time and memory, and the queue in order. Anything bosun can't read is said there (an unreadable queue, a job whose memory wasn't read, a CPU figure with why, WSL with why). It is never shown as an empty queue or as 0%.
 
 ## What do the Load bars mean?
@@ -16,13 +16,13 @@ The build queue at a glance in a Claude Code window, on Windows and in WSL. It r
 
 ## When does it read the queue?
 
-It reads the queue every 5 seconds, and only while one of these holds:
+It reads the queue every 5 seconds while one of these holds:
 
 - the pane is open;
 - a `bosun run` command of this window is running;
 - the last read showed a job of this window.
 
-Otherwise no timer runs. The timer and its reads end with the window.
+Otherwise it reads once every 30 seconds, for the status line. The timer and its reads end with the window.
 
 ## Where does it do nothing?
 

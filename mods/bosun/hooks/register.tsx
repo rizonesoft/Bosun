@@ -1,21 +1,24 @@
 // The Bosun mod (Oliver Grant's design, 2026-12-19): the build queue at a glance in a Claude Code window a person
 // opened. It runs `bosun status --json` and draws what it prints: no model calls, and the logic stays in bosun.
 //
-// - A status line while this window's own job waits or runs: its place in line, what holds the slots, how long.
+// - A status line in every window: this window's own job first (its place in line, what holds the slots, how long),
+//   and otherwise the queue itself: how many slots are busy, for whom and how long, and how many jobs wait.
 // - A pane (/bosun): a Load block (CPU and memory bars for Windows and WSL, a short CPU history beside each), the
 //   running jobs with their repository and memory, and the queue in order.
 // - A notice, never a block, when a command the person's own list calls a full build or test suite starts without
 //   `bosun run`.
 //
 // It does nothing at all in a session nobody opened (`claude -p`, an SDK host, an unattended run): no pane, no timer,
-// no hook on tool calls. The queue is read only while the pane is open or a job of this window waits or runs.
+// no hook on tool calls. The queue is read every 5 s while the pane is open or a job of this window waits or runs, and
+// every 30 s otherwise, so a dozen open windows cost the PC a read every few seconds and no more.
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, Timer } from 'claude-code'
 
 import type { BosunCpu, BosunHolder, BosunStatus, BosunWaiter } from '../types'
 
 const PANE = 'bosun'
-const EVERY = 5_000 // ms between reads while one is needed
+const EVERY = 5_000 // ms between reads while the pane is open or a job of this window waits or runs
+const IDLE = 30_000 // ms between reads that only keep the status line's view of the queue
 const READ_FOR = 10_000 // ms one read may take
 
 const status = atom({ plugin: 'bosun', key: 'status' } as const, null, { shape: 'status-1' })
@@ -101,9 +104,24 @@ const LABEL = 12 // columns of a row's name, so the meters line up
 
 export const holders = (s: BosunStatus): BosunHolder[] => s.slots.flatMap(slot => (slot.holder ? [slot.holder] : []))
 
-// The status line for this window's own job, or nothing when it has none.
+// The queue as a window with no job of its own sees it. A slot whose use can't be told, and records bosun skipped, are
+// said, never counted as free.
+export function queueLine(s: BosunStatus): string {
+  const slots = s.slots.filter(slot => !slot.above_limit || slot.busy !== false)
+  const busy = slots.filter(slot => slot.busy === true).length
+  const unknown = slots.filter(slot => slot.busy === null).length
+  const waiting = s.waiters.length ? `; ${s.waiters.length} waiting` : ''
+  const gaps = unknown || !s.records.readable || s.records.skipped ? "; part of it can't be read" : ''
+  // A job that waits beside free slots waits for memory, so the queue is not free.
+  if (!busy) return `${gaps ? 'no slot known to be busy' : waiting ? 'no slot busy' : 'queue free'}${waiting}${gaps}`
+  const held = holders(s)
+  const by = held.length ? `: ${held.map(h => `${label(h)} ${minutes(h.running_s ?? h.waited_s)}`).join(', ')}` : ''
+  return `${busy} of ${slots.length} slots busy${by}${waiting}${gaps}`
+}
+
+// The status line: this window's own job when it has one, else the queue.
 // Claude Code puts the plugin's name in front of it (`bosun: ...`), so the text never repeats it.
-export function lineFor(s: BosunStatus): string | undefined {
+export function lineFor(s: BosunStatus): string {
   const held = holders(s)
   const mine = held.find(h => h.mine)
   if (mine)
@@ -111,7 +129,7 @@ export function lineFor(s: BosunStatus): string | undefined {
       ? `running in slot ${mine.slot} for ${minutes(mine.running_s)}`
       : `slot ${mine.slot} taken, ${mine.phase ?? 'starting'}`
   const waiting = s.waiters.find(w => w.mine)
-  if (!waiting) return undefined
+  if (!waiting) return queueLine(s)
   const place = waiting.place ?? s.waiters.indexOf(waiting) + 1
   const why = waiting.waiting_for === 'memory' ? 'waiting for memory' : `${ordinal(place)} in line`
   const by = held.length ? `; slots held by ${held.map(h => `${label(h)} ${minutes(h.running_s ?? h.waited_s)}`).join(', ')}` : ''
@@ -125,6 +143,8 @@ const run = {
   inFlight: 0, // this window's `bosun run` calls the tool is still running
   ownJob: false, // the last read showed a job of this window
   timer: undefined as Timer | undefined,
+  pace: 0, // ms between that timer's reads
+  reading: 0, // reads not answered yet
   asked: 0, // reads started; a read that ends after a later one started is dropped, so an old answer never lands last
   // Each side's last CPU reads, kept only in this window and only while the pane is open: closing it forgets them.
   history: { windows: [] as (number | undefined)[], wsl: [] as (number | undefined)[] },
@@ -152,15 +172,25 @@ function readable(s: unknown): s is BosunStatus {
   )
 }
 
-const needed = () => run.attended && (run.paneUp || run.inFlight > 0 || run.ownJob)
+const pace = () => (run.paneUp || run.inFlight > 0 || run.ownJob ? EVERY : IDLE)
+
+// Sets the timer to the pace this window needs now; one already at that pace goes on undisturbed.
+function keepPace($: EngineInterface) {
+  const every = pace()
+  if (run.timer && run.pace === every) return
+  run.timer?.cancel()
+  run.pace = every
+  // A tick waits for the read before it: a slow bosun would otherwise see each answer dropped for the next.
+  run.timer = $.clock.every(every, () => void (run.reading || look($)))
+}
 
 async function look($: EngineInterface) {
   // Never rejects: a read that fails is said in the pane, and one cut off with the window is dropped. Only the latest
-  // read decides whether reading goes on, so an older one that ends first never stops what a newer one needs.
+  // read decides how often reading goes on, so an older one that ends first never slows what a newer one needs.
+  run.reading++
   const latest = await read1($).catch(() => false)
-  if (!latest) return
-  if (!needed()) stop($)
-  else if (!run.timer) run.timer = $.clock.every(EVERY, () => void look($))
+  run.reading--
+  if (latest) keepPace($)
 }
 
 // Reads the queue once; true when this read is still the latest one started, whatever it found.
@@ -181,26 +211,20 @@ async function read1($: EngineInterface): Promise<boolean> {
     $.ui.status(lineFor(now))
   } catch (error) {
     if (asked !== run.asked) return false
-    // Never "all clear": the pane says the queue can't be read, and the status line says so while a job is ours.
+    // Never "all clear": the pane and the status line both say the queue can't be read.
     const why = String(error instanceof Error ? error.message : error).slice(0, 300)
     remember(undefined, undefined)
     await update($, trouble, () => `The queue can't be read: ${why}`)
-    $.ui.status(run.inFlight > 0 || run.ownJob ? "the queue can't be read" : undefined)
+    $.ui.status("the queue can't be read")
   }
   return true
 }
 
-// Starts the reads when one is needed and none runs; resolves once the first has landed.
+// Starts the reads of a person's window, or quickens them; resolves once the first has landed.
 async function start($: EngineInterface) {
-  if (!needed() || run.timer) return
-  run.timer = $.clock.every(EVERY, () => void look($))
+  if (!run.attended || (run.timer && run.pace === pace())) return
+  keepPace($)
   await look($)
-}
-
-function stop($: EngineInterface) {
-  run.timer?.cancel()
-  run.timer = undefined
-  if (!run.ownJob) $.ui.status(undefined)
 }
 
 export const register: Register = (on, options) => {
@@ -261,7 +285,7 @@ export const register: Register = (on, options) => {
     if (e.id !== PANE) return closed
     run.paneUp = false
     run.history = { windows: [], wsl: [] }
-    if (!needed()) stop($)
+    if (run.attended) keepPace($)
     return closed
   })
 

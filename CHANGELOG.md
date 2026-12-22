@@ -17,6 +17,8 @@ Notable changes to Bosun are recorded here. The format follows [Keep a Changelog
 - The Claude Code mod (`mods/bosun`): a status line with this window's place in line, a `/bosun` pane with the queue and free memory, and a notice when a full build starts without `bosun run`.
 - `bosun status --json` gives CPU use: `cpu.busy_pct` is the PC's busy time over a quarter second (the WSL VM's work included), and `guest.cpu.busy_pct` is WSL's over its own processors, measured by the WSL shim or, from Windows, over the WSL logger's last interval. A figure not read is null with `why`, never 0; from Windows the `why` is the WSL logger's own. The fields are added to schema 1, so older readers are unchanged, and the WSL shim asks a `bosun.exe` older than the figure again without it. A WSL snapshot with more memory available than in total is not read.
 - The mod's `/bosun` pane opens on a Load block: a bar each for Windows CPU, Windows memory, WSL CPU and WSL memory, with the percent used and the memory free, green, amber or red at fixed limits (CPU 70% and 90%, memory at bosun's own floors), and a short history of each CPU bar while the pane is open (mod 0.2.0).
+- The mod's status line shows the queue in every window, not only while a job of that window waits or runs: the busy slots with their repositories, and how many jobs wait. Such a window reads the queue every 30 seconds.
+
 ### Fixed
 
 - The WSL logger's instances report now names its distro from the installer's `BOSUN_DISTRO`, as its throttle already did. A systemd user service is not given `WSL_DISTRO_NAME`, so the report named no distro and was written to `instances-wsl-default.json`.
