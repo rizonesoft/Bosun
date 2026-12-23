@@ -64,6 +64,8 @@ Install the Bosun mod at the prompt of a terminal session, on Windows and again 
 
 Then `/bosun` opens its pane. A window whose job waits in line shows its place in the status line. `mods/bosun/README.md` says what it shows and when it reads the queue.
 
+`claude plugin install footer@bosun` adds a second, optional mod: in a terminal, every plugin's footer notice (Bosun's, Heliograph's and any other's) starts with `⏵⏵` and a space, in place of Claude Code's `⚠`.
+
 ## How does the queue decide?
 
 - There are 2 slots by default, shared by Windows and WSL.
