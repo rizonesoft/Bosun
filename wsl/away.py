@@ -6,7 +6,7 @@ a place there that no other job uses: every file git tracks or would add, and .g
 an exit 0 there is taken as the answer. The command runs here, as if `bosun away` were not in front of it, when:
 
 - no machine is named, it can't be reached, or it is busy;
-- the folder is no plain checkout under the home folder (a linked worktree keeps its .git elsewhere);
+- the folder is in no Git checkout under the home folder;
 - the command failed there, or skipped tests there: a tool may be missing;
 - the command wrote into the checkout there: nothing is copied back;
 - there was no answer within BOSUN_AWAY_MAX_S seconds (1800).
@@ -31,6 +31,10 @@ HOME = pathlib.Path.home()
 STATE = pathlib.Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state") / "bosun"
 LOG = STATE / "away.jsonl"
 KEEP_HERE_S = 7 * 24 * 3600
+# What a .git folder holds for one checkout alone (gitrepository-layout, "worktrees").
+OWN = ("HEAD", "ORIG_HEAD", "FETCH_HEAD", "MERGE_*", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_*", "AUTO_MERGE", "SQUASH_MSG",
+       "COMMIT_EDITMSG", "index", "config.worktree", "logs/HEAD", "rebase-*", "sequencer", "refs/bisect", "refs/rewritten",
+       "refs/worktree", "info/sparse-checkout")
 MARK = b"\n\0bosun-away "
 SKIPS = re.compile(rb"skipped\s*[=:]\s*[1-9]|[1-9]\d* (tests? )?skipped", re.IGNORECASE)
 
@@ -62,7 +66,9 @@ aside.mkdir(exist_ok=True)
 for old in json.loads(standing.read_text()) if standing.exists() else []:
     if (place / old).is_dir():
         shutil.rmtree(aside / old.replace("/", "%"), ignore_errors=True)
-        (place / old).rename(aside / old.replace("/", "%"))
+        (place / old).rename(aside / old.replace("/", "%")); os.utime(aside / old.replace("/", "%"))
+for old in sorted(aside.iterdir(), key=lambda d: d.stat().st_mtime)[:-8]:   # projects make worktrees by the dozen
+    if old.name not in [r.replace("/", "%") for r in job["roots"]]: shutil.rmtree(old)
 if place.exists(): shutil.rmtree(place)
 standing.write_text(json.dumps(job["roots"]))
 for name, r in zip(job["roots"], roots):
@@ -119,9 +125,11 @@ def checkout(folder):
         root = pathlib.Path(os.fsdecode(git(folder, "rev-parse", "--show-toplevel").rstrip(b"\n"))).resolve()
     except (OSError, subprocess.CalledProcessError):
         raise Here(f"{folder} is in no git checkout") from None
-    if not (root / ".git").is_dir():
-        raise Here("a linked worktree keeps its .git elsewhere")
-    if re.search(rb"://[^/\s]*:[^/\s]*@|^[^=]*(pass|token|secret|extraheader)[^=]*=", git(root, "config", "--local", "--list"), re.IGNORECASE | re.MULTILINE):
+    config = git(root, "config", "--local", "--list")
+    own = pathlib.Path(os.fsdecode(git(root, "rev-parse", "--absolute-git-dir").rstrip(b"\n"))) / "config.worktree"
+    if own.exists():
+        config += git(root, "config", "--file", str(own), "--list")
+    if re.search(rb"://[^/\s]*:[^/\s]*@|^[^=]*(pass|token|secret|extraheader)[^=]*=", config, re.IGNORECASE | re.MULTILINE):
         raise Here("its git config holds a password")
     if HOME.resolve() not in root.parents:
         raise Here("the checkout is outside the home folder")
@@ -214,10 +222,19 @@ def far(host, roots, cwd, command, limit):
                 copy = ["rsync", "-a", "--modify-window=-1", "-e", shlex.join(ssh)]
                 a = subprocess.run([*copy, "--from0", "--files-from=-", f"{root}/", to], input=b"\0".join(map(os.fsencode, files)),
                                    capture_output=True, check=False, timeout=left(), preexec_fn=die_with_parent)
-                b = subprocess.run([*copy, "--delete", "--exclude=*.lock", "--exclude=/worktrees", f"{root}/.git/", f"{to}.git/"],
+                own, shared = (pathlib.Path(os.fsdecode(git(root, "rev-parse", "--path-format=absolute", x).rstrip(b"\n")))
+                               for x in ("--git-dir", "--git-common-dir"))
+                # A linked worktree goes as a plain checkout: the shared .git without what is the main checkout's own (its
+                # HEAD, index, a merge under way), then the worktree's in its place.
+                mine = [f"--exclude=/{x}" for x in OWN] if own != shared else []
+                b = subprocess.run([*copy, "--delete", "--delete-excluded", "--exclude=*.lock", "--exclude=/worktrees", *mine,
+                                    f"{shared}/", f"{to}.git/"],
                                    capture_output=True, check=False, timeout=left(), preexec_fn=die_with_parent)
-                if a.returncode or b.returncode:
-                    raise Here("the copy failed: " + os.fsdecode((a.stderr + b.stderr).strip()[-150:]))
+                c = subprocess.run([*copy, "--exclude=*.lock", "--exclude=/commondir", "--exclude=/gitdir", "--exclude=/worktrees",
+                                    f"{own}/", f"{to}.git/"],
+                                   capture_output=True, check=False, timeout=left(), preexec_fn=die_with_parent) if mine else b
+                if a.returncode or b.returncode or c.returncode:
+                    raise Here("the copy failed: " + os.fsdecode((a.stderr + b.stderr + c.stderr).strip()[-150:]))
             p.stdin.write(json.dumps(lists).encode() + b"\n")
             p.stdin.flush()
             out, mark, end = b"".join(iter(lambda: p.stdout.read(1 << 20), b"")).rpartition(MARK)
@@ -275,7 +292,7 @@ def main(argv):
         print(f"[bosun] passed on {host} in {time.time() - began:.0f} s", file=sys.stderr)
         note(key=key, passed=True, seconds=round(time.time() - began, 1))
         return 0
-    except Here as e:
+    except (Here, subprocess.SubprocessError, OSError) as e:   # whatever goes wrong with sending it, the check still runs
         print(f"[bosun] runs here: {e}", file=sys.stderr, flush=True)
         unfit = str(e) if isinstance(e, Unfit) else None
         if key:

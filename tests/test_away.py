@@ -47,7 +47,7 @@ class Away(unittest.TestCase):
 
     def away(self, script, *options, **env):
         return subprocess.run([sys.executable, "-I", AWAY, *options, "--", "bash", "-c", script], cwd=self.repo, text=True,
-                              capture_output=True, env={**self.env, **env}, timeout=60)
+                              capture_output=True, env={**self.env, **env}, timeout=60, check=False)
 
     def test_a_pass_there_is_the_answer_and_is_not_run_here(self):
         self.write("a.txt", "changed, not committed\n")
@@ -107,6 +107,10 @@ class Away(unittest.TestCase):
         self.git("config", "--unset", "sendemail.smtpPass")
         self.git("remote", "set-url", "origin", "https://me:hunter2@example.com/x.git")
         self.assertIn("its git config holds a password", self.away("true").stderr)
+        self.git("remote", "remove", "origin")
+        self.git("config", "extensions.worktreeConfig", "true")
+        self.git("config", "--worktree", "my.token", "hunter2")
+        self.assertIn("its git config holds a password", self.away("true").stderr)
         self.assertEqual(list(self.far.rglob("config")), [])
 
     def test_a_command_that_writes_runs_here(self):
@@ -116,14 +120,45 @@ class Away(unittest.TestCase):
             self.assertTrue((self.repo / made).exists())
         self.assertEqual((self.repo / "a.txt").read_text(), "two\n")
 
-    def test_no_machine_a_dead_one_and_a_worktree_run_here(self):
-        self.git("worktree", "add", "-q", str(self.home / "work/Tree"))
+    def test_no_machine_and_a_dead_one_run_here(self):
         for env, why in ({"BOSUN_AWAY_HOST": ""}, "no machine is named"), ({"BOSUN_AWAY_HOST": "down"}, "can't be reached"):
             r = self.away("echo ${THERE:-here}; exit 4", **env)
             self.assertEqual((r.returncode, r.stdout), (4, "here\n"))
             self.assertIn(why, r.stderr)
+
+    def test_a_git_that_fails_does_not_stop_the_check(self):
+        fake = self.top / "bin/git"
+        fake.write_text('#!/bin/bash\ncase "$*" in *ls-files*|*config*) exit 128;; esac\nexec /usr/bin/git "$@"\n')
+        fake.chmod(0o755)
+        r = self.away("echo ${THERE:-here}")
+        self.assertEqual((r.returncode, r.stdout), (0, "here\n"))
+        self.assertIn("runs here: Command", r.stderr)
+
+    def test_a_linked_worktree_goes_with_its_own_branch_and_index(self):
+        self.git("worktree", "add", "-q", str(self.home / "work/Tree"))
+        self.write("main.txt", "of the main checkout\n")
+        self.git("add", "main.txt")
+        (self.repo / ".git/MERGE_HEAD").write_text(subprocess.run(["git", "-C", self.repo, "rev-parse", "HEAD"], text=True,
+                                                                  capture_output=True, check=True).stdout)
         self.repo = self.home / "work/Tree"
-        self.assertIn("a linked worktree", self.away("true").stderr)
+        log = (self.home / "work/App/.git/worktrees/Tree/logs/HEAD").read_text()
+        self.assertEqual(self.away("cat .git/logs/HEAD; ls .git/MERGE_HEAD 2>/dev/null; echo ${THERE:-here}").stdout, log + "1\n")
+        self.write("tree.txt", "staged\n")
+        self.git("add", "tree.txt")
+        self.write("a.txt", "edited\n")
+        r = self.away("git branch --show-current; git status --porcelain; ls; echo ${THERE:-here}")
+        self.assertEqual(r.stdout, "Tree\n M a.txt\nA  tree.txt\na.txt\ntree.txt\n1\n")
+        self.repo = self.home / "work/App"
+        self.assertEqual(self.away("git branch --show-current; git status --porcelain").stdout.splitlines()[1:], ["A  main.txt"])
+
+    def test_only_the_last_copies_are_kept_there(self):
+        self.away("true")
+        aside = self.far / ".cache/bosun-away/0.aside"
+        for i in range(12):
+            (aside / f"old{i}").mkdir()
+            os.utime(aside / f"old{i}", (i, i))
+        self.assertIn("passed on far", self.away("true").stderr)
+        self.assertEqual({d.name for d in aside.iterdir()}, {f"old{i}" for i in range(5, 12)})
 
     def test_another_checkout_goes_beside_it(self):
         other = self.home / "work/SDK"

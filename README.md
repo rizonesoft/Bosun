@@ -138,8 +138,8 @@ bash wsl/install-server.sh 3
 
 Yes. `bosun away -- <command>` in WSL runs a read-only check of the checkout you are in on a Linux machine you name, and takes no slot here. Name it once in `~/.config/bosun/env`, as an SSH name that signs in without a password: `BOSUN_AWAY_HOST=me@my-server`. That machine needs Python 3, `rsync`, `git` and the tools your checks use.
 
-- It copies every file Git tracks or would add, and `.git`, into a place no other job uses. Ignored files and `.env` files stay home. `--with ../Other` takes another checkout along.
-- Only a pass there is the answer. A failure, a skipped test, a written file, a busy or unreachable machine or a linked worktree makes the command run here, as if `bosun away` weren't in front of it. A command that can't work there is remembered, and runs here straight away for a week.
+- It copies every file Git tracks or would add, and `.git`, into a place no other job uses. Ignored files and `.env` files stay home. `--with ../Other` takes another checkout along. A linked worktree goes with its own branch and index.
+- Only a pass there is the answer. A failure, a skipped test, a written file, or a busy or unreachable machine makes the command run here, as if `bosun away` weren't in front of it. A command that can't work there is remembered, and runs here straight away for a week.
 - Use it for checks that take more than a few seconds and only read: linters, drift checks, Python tests. Don't use it for a command that writes, publishes, measures speed or needs a screen or Windows. It can't see what a command changes outside the checkout.
 - `~/.local/state/bosun/away.jsonl` keeps what passed there and what came back, with the reason.
 
