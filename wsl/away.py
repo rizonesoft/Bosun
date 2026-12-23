@@ -154,20 +154,22 @@ def names(root):
     return sorted(out)
 
 
+def born(pid):
+    """The variables a process started with."""
+    raw = pathlib.Path(f"/proc/{pid}/environ").read_bytes()
+    return dict(os.fsdecode(x).split("=", 1) for x in raw.split(b"\0") if b"=" in x)
+
+
 def window():
-    """The variables of the agent window the command came from, or else of the oldest process of this user above it."""
-    pid, found = os.getppid(), {}
+    """The variables of the agent window the command came from. With no agent above it, those of the shell that called it:
+    what stands further up started before the login shell or a CI step set the PATH everything there has."""
+    pid = os.getppid()
     while pid > 1:
-        try:
-            raw = pathlib.Path(f"/proc/{pid}/environ").read_bytes()
-        except PermissionError:                  # another user's: the window is below it
-            break
-        found = dict(os.fsdecode(x).split("=", 1) for x in raw.split(b"\0") if b"=" in x)
         name, _, rest = pathlib.Path(f"/proc/{pid}/stat").read_text().partition("(")[2].rpartition(")")
         if re.match("claude|codex|agy", name):
-            break
+            return born(pid)
         pid = int(rest.split()[1])
-    return found
+    return born(os.getppid())
 
 
 def asked():
