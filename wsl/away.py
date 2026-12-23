@@ -103,7 +103,15 @@ def stamp():
             seen[f] = (s.st_mtime_ns, s.st_size, s.st_mode)
     return seen
 before = stamp()
-p = subprocess.Popen(["bash", "-lc", "cd " + job["cwd"] + " && " + job["command"]], cwd=place, env={**os.environ, **job["env"]}, stdin=subprocess.DEVNULL, start_new_session=True)
+# Its own temporary folder, on the disk and emptied for each job: /tmp is often a small one in memory, and what the tests of
+# one job leave there (pytest keeps its last three runs) made every later check fail.
+temp = pathlib.Path(os.environ.get("BOSUN_AWAY_TMP") or "/var/tmp") / f"bosun-away-{os.getuid()}-{n}"
+def empty():
+    if not temp.exists(): return
+    for d, _, _ in os.walk(temp): os.chmod(d, 0o700)   # a test may leave a folder nobody can write to
+    shutil.rmtree(temp, ignore_errors=True)
+empty(); temp.mkdir(mode=0o700)
+p = subprocess.Popen(["bash", "-lc", "cd " + job["cwd"] + " && " + job["command"]], cwd=place, env={**os.environ, **job["env"], "TMPDIR": str(temp)}, stdin=subprocess.DEVNULL, start_new_session=True)
 def stop(*_):
     try: os.killpg(p.pid, signal.SIGKILL)
     except ProcessLookupError: pass              # it has ended, and left nothing running
@@ -111,6 +119,7 @@ threading.Thread(target=lambda: (sys.stdin.read(), stop()), daemon=True).start()
 signal.signal(signal.SIGTERM, stop); signal.signal(signal.SIGHUP, stop)
 rc = p.wait()
 stop()                                           # what the command left running
+empty()
 after = stamp()
 wrote = sorted(os.path.relpath(f, place) for f in {*before, *after} if before.get(f) != after.get(f))
 sys.stdout.write("\n\0bosun-away " + json.dumps({"rc": rc, "wrote": [w for w in wrote if not any(w.startswith(d) for d in job["drop"])][:5]})); sys.stdout.flush()

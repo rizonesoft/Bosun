@@ -68,6 +68,14 @@ class Away(unittest.TestCase):
         self.assertEqual(self.away("ls -A | grep -v '^.git$'; echo ${THERE:-here}").stdout, ".env.example\n.gitignore\na.txt\n1\n")
         self.assertEqual([p for p in self.far.rglob("*") if p.name in ("secret.txt", ".env")], [])
 
+    def test_what_a_job_leaves_in_its_temporary_folder_is_gone(self):
+        temp = self.top / "far-tmp"
+        temp.mkdir()
+        r = self.away('f=$(mktemp -d) && touch $f/x && chmod 500 $f && echo $f ${THERE:-here}', BOSUN_AWAY_TMP=str(temp))
+        self.assertTrue(r.stdout.startswith(f"{temp}/bosun-away-{os.getuid()}-0/"), r.stdout + r.stderr)
+        self.assertTrue(r.stdout.endswith(" 1\n"), r.stdout)
+        self.assertEqual(list(temp.iterdir()), [])
+
     def test_a_failure_there_is_decided_here_and_remembered(self):
         script = 'test -z "$THERE" && echo here'
         first, second = self.away(script), self.away(script)
