@@ -310,7 +310,7 @@ done
 # Named pipes rather than coproc: bash unsets a coproc's variables the moment it
 # exits, which would abort this script under set -u if bosun.exe failed early.
 pipes="$(mktemp -d)" || die "cannot create a temp folder"
-mkfifo "$pipes/in" "$pipes/out"
+mkfifo "$pipes/in" "$pipes/out" "$pipes/life" "$pipes/ready"
 # One deadline covers both the slot wait and the guest memory wait, kept in milliseconds: bash's SECONDS counts whole
 # wall-clock seconds from when it was set, so a three second wait could end after barely two.
 now_ms() {
@@ -327,8 +327,20 @@ command -v setsid >/dev/null && detach=(setsid)
 # job's two halves (a Linux pid is unique only within one distro). A distro name bosun.exe wouldn't take is left out.
 guest=(--guest-pid "$$")
 [[ "${WSL_DISTRO_NAME:-}" =~ ^[A-Za-z0-9._-]{1,64}$ ]] && guest+=(--guest-distro "$WSL_DISTRO_NAME")
-"${detach[@]}" "$EXE" acquire "${args[@]}" --queued-at-ms "$began_ms" "${guest[@]}" <"$pipes/in" >"$pipes/out" &
+# Killed outright while it waits (SIGKILL to its process group, as a test helper's timeout does), this script runs no trap,
+# and the acquire would keep the dead job's place in line for the whole wait. So a guard in a session of its own reads a
+# pipe only this script holds open: first the acquire's pid, then a line when the wait is over. The pipe closing without
+# that line stops the acquire. It is up before the acquire starts, and one that can't start within 10 s is done without.
+# Both pipes are opened for reading and writing, so no open waits for the guard; TMOUT would end its reads early.
+# The shell picks the numbers, so a descriptor the caller handed down for the job stays its own.
+exec {life}<>"$pipes/life" {ready}<>"$pipes/ready" {guard_in}<"$pipes/life"
+"${detach[@]}" bash -c 'unset TMOUT; echo up; exec >/dev/null; read -r p && { read -r _ || kill "$p"; }' \
+  <&"$guard_in" >&"$ready" 2>/dev/null {life}>&- {ready}>&- {guard_in}<&- &
+read -r -t 10 _ <&"$ready"
+exec {ready}>&- {guard_in}<&-
+"${detach[@]}" "$EXE" acquire "${args[@]}" --queued-at-ms "$began_ms" "${guest[@]}" <"$pipes/in" >"$pipes/out" {life}>&- &
 hold_pid=$!
+( echo "$hold_pid" >&"$life" ) 2>/dev/null
 exec 3>"$pipes/in" 4<"$pipes/out"
 rm -rf "$pipes"
 
@@ -356,6 +368,8 @@ while :; do
   fi
 done
 trap - TERM INT HUP
+( echo done >&"$life" ) 2>/dev/null
+exec {life}>&-
 reply="${reply%$'\r'}"
 if [ "$reply" = "skipped" ] || { [ -n "$OR_SKIP" ] && [ "${reply%% *}" != "acquired" ]; }; then
   # --or-skip never starts a job without its place, so a slot service that can't answer skips it too, and says so.

@@ -215,6 +215,21 @@ kill -TERM "$shim" 2>/dev/null
 wait "$shim"; code=$?
 [ "$code" = 143 ] && [ ! -e "$WORK/ran" ]; check $? "a shim cancelled while it waits starts nothing (exit $code)"
 gone "$WORK/mute3.pid"; check $? "a shim cancelled while it waits stops the mute acquire"
+# Killed outright with its whole process group while it waits (2026-12-23: a test helper's timeout does this, and each such
+# job kept its place in line for up to the 12 hour wait), it cannot stop the acquire itself, so something else must.
+TMOUT=1 MUTE_PID="$WORK/mute4.pid" BOSUN_EXE="$WORK/mute.sh" setsid "$SHIM" run --ns "$NS" --max-wait 600 --min-guest-mb 0 -- touch "$WORK/ran" 2>/dev/null &
+shim=$!
+for _ in $(seq 1 50); do [ -s "$WORK/mute4.pid" ] && break; sleep 0.1; done
+sleep 3  # past the TMOUT, which must not make the guard stop an acquire whose shim still waits
+p="$(cat "$WORK/mute4.pid")"
+kill -0 "$shim" 2>/dev/null && kill -0 "$p" 2>/dev/null && [ "$(ps -o pgid= -p "$p" | tr -d ' ')" != "$shim" ]
+check $? "a waiting acquire lives on beside its shim, in a process group of its own"
+kill -KILL -- "-$shim" 2>/dev/null; check $? "the waiting shim's process group is there to kill"
+wait "$shim" 2>/dev/null
+gone "$WORK/mute4.pid" && [ ! -e "$WORK/ran" ]; check $? "a shim killed outright while it waits leaves no acquire in line"
+# A descriptor the caller hands down reaches the job, and none of the wait's own pipes does.
+got="$("$SHIM" run --ns "$NS" --min-avail-mb 0 --min-guest-mb 0 -- bash -c 'cat <&5; ls -l /proc/self/fd | grep -c "pipes\|life\|tmp\."' 5< <(echo mine) 2>/dev/null | tr '\n' ' ')"
+[ "$got" = "mine 0 " ]; check $? "the caller's descriptor 5 reaches the job and the wait's pipes do not (got $got)"
 for f in "$WORK"/mute*.pid; do stop "$f"; done
 
 # A job that does nothing gives its slot up and still ends as itself; a busy one keeps it; one past the longest run stops.

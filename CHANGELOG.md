@@ -23,6 +23,7 @@ Notable changes to Bosun are recorded here. The format follows [Keep a Changelog
 
 ### Fixed
 
+- `bosun run` in WSL, killed outright while it waits (SIGKILL, as a test helper sends on a timeout), leaves its place in line within seconds. It kept it for up to the 12 hour wait.
 - The WSL logger's instances report now names its distro from the installer's `BOSUN_DISTRO`, as its throttle already did. A systemd user service is not given `WSL_DISTRO_NAME`, so the report named no distro and was written to `instances-wsl-default.json`.
 - The Bosun Panel design, interface spec, mockup and implementation plan.
 
