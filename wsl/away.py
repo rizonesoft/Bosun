@@ -193,7 +193,10 @@ def window():
 
 def asked():
     """The variables set for this command alone, such as PYTHONPATH: without them it would be another check there."""
-    start = window()
+    try:
+        start = window()
+    except (PermissionError, FileNotFoundError):  # its caller has ended, and a process of root's stands in for it
+        raise Here("it was detached from its window: start it with the agent's own background option, not with & or setsid") from None
     new = {k: v for k, v in os.environ.items() if start.get(k) != v and not THEIRS.fullmatch(k)}
     path = [d for d in (new.pop("PATH", None) or start.get("PATH", "")).split(":") if d not in start.get("PATH", "").split(":") and "/.claude/" not in d]
     if path:

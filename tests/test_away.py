@@ -1,5 +1,6 @@
 """bosun away: a pass there is the answer, and everything else runs here. A fake ssh stands in for the other machine: a second
 home folder on this one."""
+import importlib.util
 import json
 import os
 import pathlib
@@ -8,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 AWAY = pathlib.Path(__file__).resolve().parents[1] / "wsl/away.py"
 SSH = """#!/bin/bash
@@ -104,6 +106,15 @@ class Away(unittest.TestCase):
         self.assertEqual((first.stdout, second.stdout), ("here\n", "here\n"))
         self.assertIn("not done there within 4 s", first.stderr)
         self.assertIn("on an earlier run", second.stderr)
+
+    def test_a_command_detached_from_its_window_says_so(self):
+        # Adopted by WSL's own process, whose variables only root may read (2026-12-23).
+        spec = importlib.util.spec_from_file_location("away", AWAY)
+        away = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(away)
+        for error in PermissionError, FileNotFoundError:
+            with mock.patch.object(away, "born", side_effect=error), self.assertRaisesRegex(away.Here, "detached from its window"):
+                away.asked()
 
     def test_tests_skipped_there_are_run_here(self):
         r = self.away('[ -z "$THERE" ] && echo "OK" || echo "OK (skipped=2)"')
