@@ -217,7 +217,7 @@ wait "$shim"; code=$?
 gone "$WORK/mute3.pid"; check $? "a shim cancelled while it waits stops the mute acquire"
 # Killed outright with its whole process group while it waits (2026-12-23: a test helper's timeout does this, and each such
 # job kept its place in line for up to the 12 hour wait), it cannot stop the acquire itself, so something else must.
-TMOUT=1 MUTE_PID="$WORK/mute4.pid" BOSUN_EXE="$WORK/mute.sh" setsid "$SHIM" run --ns "$NS" --max-wait 600 --min-guest-mb 0 -- touch "$WORK/ran" 2>/dev/null &
+TMOUT=1 MUTE_PID="$WORK/mute4.pid" BOSUN_EXE="$WORK/mute.sh" setsid env SHELLOPTS=monitor "$SHIM" run --ns "$NS" --max-wait 600 --min-guest-mb 0 -- touch "$WORK/ran" 2>/dev/null &
 shim=$!
 for _ in $(seq 1 50); do [ -s "$WORK/mute4.pid" ] && break; sleep 0.1; done
 sleep 3  # past the TMOUT, which must not make the guard stop an acquire whose shim still waits

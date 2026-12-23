@@ -333,12 +333,15 @@ guest=(--guest-pid "$$")
 # that line stops the acquire. It is up before the acquire starts, and one that can't start within 10 s is done without.
 # Both pipes are opened for reading and writing, so no open waits for the guard; TMOUT would end its reads early.
 # The shell picks the numbers, so a descriptor the caller handed down for the job stays its own.
+# The acquire lets go of the life pipe before it opens its own, which can wait. Job control, which an exported SHELLOPTS
+# can turn on, would make setsid fork and leave $! naming a process that has ended.
+set +m
 exec {life}<>"$pipes/life" {ready}<>"$pipes/ready" {guard_in}<"$pipes/life"
 "${detach[@]}" bash -c 'unset TMOUT; echo up; exec >/dev/null; read -r p && { read -r _ || kill "$p"; }' \
   <&"$guard_in" >&"$ready" 2>/dev/null {life}>&- {ready}>&- {guard_in}<&- &
 read -r -t 10 _ <&"$ready"
 exec {ready}>&- {guard_in}<&-
-"${detach[@]}" "$EXE" acquire "${args[@]}" --queued-at-ms "$began_ms" "${guest[@]}" <"$pipes/in" >"$pipes/out" {life}>&- &
+"${detach[@]}" "$EXE" acquire "${args[@]}" --queued-at-ms "$began_ms" "${guest[@]}" {life}>&- <"$pipes/in" >"$pipes/out" &
 hold_pid=$!
 ( echo "$hold_pid" >&"$life" ) 2>/dev/null
 exec 3>"$pipes/in" 4<"$pipes/out"
