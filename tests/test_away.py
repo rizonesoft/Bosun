@@ -31,7 +31,7 @@ class Away(unittest.TestCase):
         fake.write_text(SSH)
         fake.chmod(0o755)
         self.env = {**os.environ, "HOME": str(self.home), "FAR_HOME": str(self.far), "BOSUN_AWAY_SSH": str(fake),
-                    "BOSUN_AWAY_HOST": "far", "XDG_STATE_HOME": str(self.home / "state")}
+                    "BOSUN_AWAY_HOST": "far", "XDG_STATE_HOME": str(self.home / "state"), "BOSUN_AWAY_TMP": str(self.top)}
         self.env.pop("THERE", None)
         self.git("init", "-q")
         self.write("a.txt", "one\n")
@@ -85,6 +85,25 @@ class Away(unittest.TestCase):
         r = self.away("echo no; exit 3")
         self.assertEqual((r.returncode, r.stdout), (3, "no\n"))
         self.assertNotIn("earlier run", self.away("echo no; exit 3").stderr)  # it fails here too, so it is sent again
+
+    def test_a_long_command_waits_for_its_turn_here(self):
+        queue = self.top / "bin/queue"
+        queue.write_text('#!/bin/bash\necho "queued: $1 $2"; shift 2; exec "$@"\n')
+        queue.chmod(0o755)
+        env = {"BOSUN_AWAY_QUEUE": str(queue), "BOSUN_AWAY_LONG_S": "1.5"}
+        script = '[ -z "$THERE" ] || { sleep 1.6; exit 1; }; echo here; exit 5'
+        r = self.away(script, **env)
+        self.assertEqual((r.returncode, r.stdout), (5, "queued: run --\nhere\n"))
+        # Known to be long, it waits its turn also when the other machine takes nothing.
+        self.assertEqual(self.away(script, **{**env, "BOSUN_AWAY_HOST": "down"}).stdout, "queued: run --\nhere\n")
+        self.assertEqual(self.away("exit 5", **{**env, "BOSUN_AWAY_LONG_S": "50"}).stdout, "")
+
+    def test_one_too_slow_there_is_remembered(self):
+        script = '[ -z "$THERE" ] || sleep 30; echo ${THERE:-here}'
+        first, second = (self.away(script, BOSUN_AWAY_MAX_S="4") for _ in range(2))
+        self.assertEqual((first.stdout, second.stdout), ("here\n", "here\n"))
+        self.assertIn("not done there within 4 s", first.stderr)
+        self.assertIn("on an earlier run", second.stderr)
 
     def test_tests_skipped_there_are_run_here(self):
         r = self.away('[ -z "$THERE" ] && echo "OK" || echo "OK (skipped=2)"')

@@ -12,6 +12,7 @@ an exit 0 there is taken as the answer. The command runs here, as if `bosun away
 - there was no answer within BOSUN_AWAY_MAX_S seconds (1800).
 
 A command that didn't pass there and passes here can't work there: it is remembered, and runs here straight away for a week.
+One that has shown it takes over a minute waits for its turn here with `bosun run`, as any full suite does.
 """
 import argparse
 import ctypes
@@ -20,6 +21,7 @@ import os
 import pathlib
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -31,6 +33,7 @@ HOME = pathlib.Path.home()
 STATE = pathlib.Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state") / "bosun"
 LOG = STATE / "away.jsonl"
 KEEP_HERE_S = 7 * 24 * 3600
+LONG_S = float(os.environ.get("BOSUN_AWAY_LONG_S") or 60)
 # What a .git folder holds for one checkout alone (gitrepository-layout, "worktrees").
 OWN = ("HEAD", "ORIG_HEAD", "FETCH_HEAD", "MERGE_*", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_*", "AUTO_MERGE", "SQUASH_MSG",
        "COMMIT_EDITMSG", "index", "config.worktree", "logs/HEAD", "rebase-*", "sequencer", "refs/bisect", "refs/rewritten",
@@ -201,13 +204,20 @@ def ssh_command():
 
 
 def past(key):
-    """Why this command must run here, when it couldn't work there in the last week."""
-    here = None
+    """Why this command must run here, when it couldn't work there in the last week, and the longest it has taken there."""
+    here, longest = None, 0
     for text in LOG.read_text(encoding="utf-8").splitlines() if LOG.exists() else ():
         r = json.loads(text)
         if r.get("key") == key and time.time() - r["time"] < KEEP_HERE_S:
             here = r.get("keep_here", here)
-    return here
+            longest = max(longest, r.get("seconds", 0))
+    return here, longest
+
+
+def queued(command):
+    """The command behind this machine's queue. Inside a job that holds a slot already, bosun run passes straight through."""
+    bosun = os.environ.get("BOSUN_AWAY_QUEUE") or shutil.which("bosun") or str(HOME / "bin/bosun")
+    return [bosun, "run", "--", *command] if os.access(bosun, os.X_OK) else command
 
 
 def note(**kv):
@@ -218,9 +228,12 @@ def note(**kv):
         f.write(json.dumps({"time": time.time(), **kv}) + "\n")
 
 
+LIBC = ctypes.CDLL(None)                         # loaded here: a child between fork and exec must not wait for a lock
+
+
 def die_with_parent():
     """In a child, before its command starts: a caller that is killed outright takes the command with it."""
-    ctypes.CDLL(None).prctl(1, signal.SIGKILL)   # PR_SET_PDEATHSIG
+    LIBC.prctl(1, signal.SIGKILL)   # PR_SET_PDEATHSIG
 
 
 def placed(folder):
@@ -249,7 +262,8 @@ def far(host, roots, cwd, command, extra, drop, limit):
     with tempfile.TemporaryFile() as err:
         p = subprocess.Popen([*ssh, host, "python3 -I -c " + shlex.quote(FAR)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err,
                              bufsize=0)
-        late = threading.Timer(limit, p.kill)
+        slow = threading.Event()
+        late = threading.Timer(limit, lambda: (slow.set(), p.kill()))
         late.start()
         try:
             job = {"roots": rel, "cwd": shlex.quote(placed(cwd)), "command": shlex.join(command), "env": extra, "drop": [f"{rel[0]}/{d.strip('/')}/" for d in drop]}
@@ -283,6 +297,8 @@ def far(host, roots, cwd, command, extra, drop, limit):
             p.stdin.write(json.dumps(lists).encode() + b"\n")
             p.stdin.flush()
             out, mark, end = b"".join(iter(lambda: p.stdout.read(1 << 20), b"")).rpartition(MARK)
+            if not mark and slow.is_set():
+                raise Unfit(f"not done there within {limit:.0f} s")
             if not mark:
                 raise Here(f"{host}: no answer")
             result = json.loads(end)
@@ -290,6 +306,7 @@ def far(host, roots, cwd, command, extra, drop, limit):
             raise Here(f"{host}: {type(e).__name__}") from None
         finally:
             late.cancel()
+            late.join()                          # no thread is ending while the command is started here
             p.kill()
             p.wait()
         err.seek(0)
@@ -320,7 +337,7 @@ def main(argv):
     if not command:
         ap.error("name a command after --")
     host = os.environ.get("BOSUN_AWAY_HOST", "")
-    began, key, unfit = time.time(), None, None
+    began, key, unfit, longest = time.time(), None, None, 0
     try:
         if not host:
             raise Here("no machine is named (BOSUN_AWAY_HOST)")
@@ -330,7 +347,7 @@ def main(argv):
             raise Here("one checkout is inside the other")
         extra = asked()
         key = f"{cwd}: {' '.join([*(f'{k}={shlex.quote(v)}' for k, v in sorted(extra.items())), shlex.join(command), *(f'[drop {d}]' for d in a.drop)])}"
-        keep = past(key)
+        keep, longest = past(key)
         if keep:
             raise Here(f"{keep}, on an earlier run")
         out, errors = far(host, roots, cwd, command, extra, a.drop, float(os.environ.get("BOSUN_AWAY_MAX_S") or 1800))
@@ -345,6 +362,8 @@ def main(argv):
         unfit = str(e) if isinstance(e, Unfit) else None
         if key:
             note(key=key, passed=False, why=str(e), seconds=round(time.time() - began, 1))
+        if max(longest, time.time() - began) > LONG_S:
+            command = queued(command)
     if not unfit:
         try:
             os.execvp(command[0], command)
