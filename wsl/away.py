@@ -11,7 +11,8 @@ an exit 0 there is taken as the answer. The command runs here, as if `bosun away
 - the command wrote into the checkout there: nothing is copied back;
 - there was no answer within BOSUN_AWAY_MAX_S seconds (240): it is for the small checks that add up.
 
-A command that didn't pass there and passes here can't work there: it is remembered, and runs here straight away for a week.
+A command that didn't pass there and passes here can't work there: it is remembered for all worktrees of the project, and runs
+here straight away for a week. So is one that took too long there, whatever its answer is here.
 One that has shown it takes over a minute waits for its turn here with `bosun run`, as any full suite does.
 """
 import argparse
@@ -29,13 +30,23 @@ import tempfile
 import threading
 import time
 
+
+def seconds(name, usual):
+    """A number of seconds from the settings. One that can't be read must not stop a check, so the usual one stands in."""
+    try:
+        return float(os.environ.get(name) or usual)
+    except ValueError:
+        print(f"[bosun] {name} is not a number: {usual} is used", file=sys.stderr)
+        return float(usual)
+
+
 HOME = pathlib.Path.home()
 STATE = pathlib.Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state") / "bosun"
 LOG = STATE / "away.jsonl"
 KEEP_HERE_S = 7 * 24 * 3600
-LONG_S = float(os.environ.get("BOSUN_AWAY_LONG_S") or 60)
+LONG_S = seconds("BOSUN_AWAY_LONG_S", 60)
 # On 2026-12-23, 34 of 35 checks that passed there took under 200 s, and the longer ones cost most of the time that was lost.
-MAX_S = float(os.environ.get("BOSUN_AWAY_MAX_S") or 240)
+MAX_S = seconds("BOSUN_AWAY_MAX_S", 240)
 # What a .git folder holds for one checkout alone (gitrepository-layout, "worktrees").
 OWN = ("HEAD", "ORIG_HEAD", "FETCH_HEAD", "MERGE_*", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_*", "AUTO_MERGE", "SQUASH_MSG",
        "COMMIT_EDITMSG", "index", "config.worktree", "logs/HEAD", "rebase-*", "sequencer", "refs/bisect", "refs/rewritten",
@@ -315,7 +326,7 @@ def far(host, roots, cwd, command, extra, drop, limit):
             p.stdin.flush()
             out, mark, end = b"".join(iter(lambda: p.stdout.read(1 << 20), b"")).rpartition(MARK)
             if not mark and slow.is_set():
-                raise Unfit(f"not done there within {limit:.0f} s")
+                raise Slow(f"not done there within {limit:.0f} s")
             if not mark:
                 raise Here(f"{host}: no answer")
             result = json.loads(end)
@@ -342,6 +353,10 @@ class Unfit(Here):
     """The command itself did not do there what it does here."""
 
 
+class Slow(Unfit):
+    """It took too long there, which is so whatever its answer is here."""
+
+
 def main(argv):
     ap = argparse.ArgumentParser(prog="bosun away", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--with", dest="also", action="append", default=[], metavar="FOLDER",
@@ -364,7 +379,9 @@ def main(argv):
             raise Here("one checkout is inside the other")
         extra = asked()
         only_here([*command, *extra.values()])
-        key = f"{cwd}: {' '.join([*(f'{k}={shlex.quote(v)}' for k, v in sorted(extra.items())), shlex.join(command), *(f'[drop {d}]' for d in a.drop)])}"
+        # Every worktree of a project learns from the others: they come and go, and the same check stays too slow in each.
+        shared = pathlib.Path(os.fsdecode(git(roots[0], "rev-parse", "--path-format=absolute", "--git-common-dir").rstrip(b"\n")))
+        key = f"{shared} {cwd.relative_to(roots[0])}: {' '.join([*(f'{k}={shlex.quote(v)}' for k, v in sorted(extra.items())), shlex.join(command), *(f'[drop {d}]' for d in a.drop)])}"
         keep, longest = past(key)
         if keep:
             raise Here(f"{keep}, on an earlier run")
@@ -379,7 +396,8 @@ def main(argv):
         print(f"[bosun] runs here: {e}", file=sys.stderr, flush=True)
         unfit = str(e) if isinstance(e, Unfit) else None
         if key:
-            note(key=key, passed=False, why=str(e), seconds=round(time.time() - began, 1))
+            slow = {"keep_here": unfit} if isinstance(e, Slow) else {}
+            note(key=key, passed=False, why=str(e), seconds=round(time.time() - began, 1), **slow)
         if max(longest, time.time() - began) > LONG_S:
             command = queued(command)
     if not unfit:

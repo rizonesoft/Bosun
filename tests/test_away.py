@@ -107,6 +107,17 @@ class Away(unittest.TestCase):
         self.assertIn("not done there within 4 s", first.stderr)
         self.assertIn("on an earlier run", second.stderr)
 
+    def test_one_too_slow_there_is_remembered_when_it_fails_here_and_in_another_worktree(self):
+        # The same failing test of a worktree lost its four minutes twice in ten (2026-12-23).
+        script = '[ -z "$THERE" ] || sleep 30; exit 3'
+        first = self.away(script, BOSUN_AWAY_MAX_S="4")
+        self.assertIn("not done there within 4 s", first.stderr)
+        self.git("worktree", "add", "-q", str(self.top / "home/work/tree"))
+        self.repo = self.top / "home/work/tree"
+        second = self.away(script, BOSUN_AWAY_MAX_S="4")
+        self.assertEqual((first.returncode, second.returncode), (3, 3))
+        self.assertIn("on an earlier run", second.stderr)
+
     def test_a_command_detached_from_its_window_says_so(self):
         # Adopted by WSL's own process, whose variables only root may read (2026-12-23).
         spec = importlib.util.spec_from_file_location("away", AWAY)
@@ -115,6 +126,11 @@ class Away(unittest.TestCase):
         for error in PermissionError, FileNotFoundError:
             with mock.patch.object(away, "born", side_effect=error), self.assertRaisesRegex(away.Here, "detached from its window"):
                 away.asked()
+
+    def test_a_limit_that_is_no_number_stops_no_check(self):
+        r = self.away("echo ${THERE:-here}", BOSUN_AWAY_MAX_S="4m")
+        self.assertEqual((r.returncode, r.stdout), (0, "1\n"))
+        self.assertIn("BOSUN_AWAY_MAX_S is not a number: 240 is used", r.stderr)
 
     def test_tests_skipped_there_are_run_here(self):
         r = self.away('[ -z "$THERE" ] && echo "OK" || echo "OK (skipped=2)"')
