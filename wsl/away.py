@@ -6,7 +6,7 @@ a place there that no other job uses: every file git tracks or would add, and .g
 an exit 0 there is taken as the answer. The command runs here, as if `bosun away` were not in front of it, when:
 
 - no machine is named, it can't be reached, or it is busy;
-- the folder is in no Git checkout under the home folder;
+- the folder is in no Git checkout;
 - the command failed there, or skipped tests there: a tool may be missing;
 - the command wrote into the checkout there: nothing is copied back;
 - there was no answer within BOSUN_AWAY_MAX_S seconds (1800).
@@ -131,8 +131,6 @@ def checkout(folder):
         config += git(root, "config", "--file", str(own), "--list")
     if re.search(rb"://[^/\s]*:[^/\s]*@|^[^=]*(pass|token|secret|extraheader)[^=]*=", config, re.IGNORECASE | re.MULTILINE):
         raise Here("its git config holds a password")
-    if HOME.resolve() not in root.parents:
-        raise Here("the checkout is outside the home folder")
     return root
 
 
@@ -183,6 +181,12 @@ def die_with_parent():
     ctypes.CDLL(None).prctl(1, signal.SIGKILL)   # PR_SET_PDEATHSIG
 
 
+def placed(folder):
+    """Where a folder stands in its place there: a checkout and the one beside it keep their positions."""
+    home = HOME.resolve()
+    return str(folder.relative_to(home if home in folder.parents else "/"))
+
+
 def line(pipe):
     out = b""
     while (byte := pipe.read(1)) and byte != b"\n":
@@ -193,8 +197,7 @@ def line(pipe):
 def far(host, roots, cwd, command, limit):
     """The command's output there, as (stdout, stderr), or Here with the reason."""
     ssh = ssh_command()
-    home = HOME.resolve()
-    rel = [str(r.relative_to(home)) for r in roots]
+    rel = [placed(r) for r in roots]
     end = time.monotonic() + limit
 
     def left():                                  # a copy ends before the place it writes to is given up
@@ -207,7 +210,7 @@ def far(host, roots, cwd, command, limit):
         late = threading.Timer(limit, p.kill)
         late.start()
         try:
-            job = {"roots": rel, "cwd": shlex.quote(str(cwd.relative_to(home))), "command": shlex.join(command)}
+            job = {"roots": rel, "cwd": shlex.quote(placed(cwd)), "command": shlex.join(command)}
             try:
                 p.stdin.write(json.dumps(job).encode() + b"\n")
                 p.stdin.flush()

@@ -151,6 +151,11 @@ class Away(unittest.TestCase):
         self.repo = self.home / "work/App"
         self.assertEqual(self.away("git branch --show-current; git status --porcelain").stdout.splitlines()[1:], ["A  main.txt"])
 
+    def test_a_checkout_outside_the_home_folder_goes_too(self):
+        self.git("worktree", "add", "-q", str(self.top / "scratch/Tree"))
+        self.repo = self.top / "scratch/Tree"
+        self.assertEqual(self.away("cat a.txt; echo ${THERE:-here}").stdout, "one\n1\n")
+
     def test_only_the_last_copies_are_kept_there(self):
         self.away("true")
         aside = self.far / ".cache/bosun-away/0.aside"
