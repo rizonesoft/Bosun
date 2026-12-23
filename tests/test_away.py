@@ -30,7 +30,7 @@ class Away(unittest.TestCase):
         fake = self.top / "bin/ssh"
         fake.write_text(SSH)
         fake.chmod(0o755)
-        self.env = {**os.environ, "HOME": str(self.home), "FAR_HOME": str(self.far), "PATH": f"{fake.parent}:{os.environ['PATH']}",
+        self.env = {**os.environ, "HOME": str(self.home), "FAR_HOME": str(self.far), "BOSUN_AWAY_SSH": str(fake),
                     "BOSUN_AWAY_HOST": "far", "XDG_STATE_HOME": str(self.home / "state")}
         self.env.pop("THERE", None)
         self.git("init", "-q")
@@ -127,12 +127,24 @@ class Away(unittest.TestCase):
             self.assertIn(why, r.stderr)
 
     def test_a_git_that_fails_does_not_stop_the_check(self):
-        fake = self.top / "bin/git"
-        fake.write_text('#!/bin/bash\ncase "$*" in *ls-files*|*config*) exit 128;; esac\nexec /usr/bin/git "$@"\n')
-        fake.chmod(0o755)
+        (self.repo / ".git/index").write_bytes(b"not an index")
         r = self.away("echo ${THERE:-here}")
         self.assertEqual((r.returncode, r.stdout), (0, "here\n"))
         self.assertIn("runs here: Command", r.stderr)
+
+    def test_a_variable_set_for_the_command_goes_along_unless_it_is_a_secret(self):
+        self.assertEqual(self.away("echo $PYTHONPATH ${THERE:-here}", PYTHONPATH="tests:tools").stdout, "tests:tools 1\n")
+        self.assertIn("runs here: MY_TOKEN may be a password", self.away("true", MY_TOKEN="hunter2").stderr)
+        self.assertIn("DATABASE_URL may be a password", self.away("true", DATABASE_URL="pg://me:hunter2@db/x").stderr)
+        self.assertNotIn("hunter2", (self.home / "state/bosun/away.jsonl").read_text() if (self.home / "state/bosun/away.jsonl").exists() else "")
+        self.assertIn("programs of its own (.)", self.away("true", PATH=f":{os.environ['PATH']}").stderr)
+        r = self.away("true", PATH=f"{self.top}/bin:{os.environ['PATH']}")
+        self.assertIn("runs here: it brings programs of its own", r.stderr)
+
+    def test_a_folder_of_caches_may_be_written(self):
+        script = "mkdir -p build; echo x > build/cache; echo ${THERE:-here}"
+        self.assertEqual(self.away(script, "--drop", "build").stdout, "1\n")
+        self.assertIn("runs here: it writes files", self.away("echo y > a.txt", "--drop", "build").stderr)
 
     def test_a_linked_worktree_goes_with_its_own_branch_and_index(self):
         self.git("worktree", "add", "-q", str(self.home / "work/Tree"))

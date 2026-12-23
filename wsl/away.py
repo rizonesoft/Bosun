@@ -35,6 +35,9 @@ KEEP_HERE_S = 7 * 24 * 3600
 OWN = ("HEAD", "ORIG_HEAD", "FETCH_HEAD", "MERGE_*", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_*", "AUTO_MERGE", "SQUASH_MSG",
        "COMMIT_EDITMSG", "index", "config.worktree", "logs/HEAD", "rebase-*", "sequencer", "refs/bisect", "refs/rewritten",
        "refs/worktree", "info/sparse-checkout")
+# Variables that belong to the window and the shell, not to the command.
+THEIRS = re.compile("_|HOME|PWD|OLDPWD|SHLVL|SHELL|COLORTERM|TERM|COLUMNS|LINES|WSLENV|GIT_EDITOR|NoDefaultCurrentDirectoryInExePath"
+                    "|(BOSUN|CLAUDE|CODEX|AI_|COREPACK|XDG|SSH|TMUX|WT|VSCODE)_?.*")
 MARK = b"\n\0bosun-away "
 SKIPS = re.compile(rb"skipped\s*[=:]\s*[1-9]|[1-9]\d* (tests? )?skipped", re.IGNORECASE)
 
@@ -100,7 +103,7 @@ def stamp():
             seen[f] = (s.st_mtime_ns, s.st_size, s.st_mode)
     return seen
 before = stamp()
-p = subprocess.Popen(["bash", "-lc", "cd " + job["cwd"] + " && " + job["command"]], cwd=place, stdin=subprocess.DEVNULL, start_new_session=True)
+p = subprocess.Popen(["bash", "-lc", "cd " + job["cwd"] + " && " + job["command"]], cwd=place, env={**os.environ, **job["env"]}, stdin=subprocess.DEVNULL, start_new_session=True)
 def stop(*_):
     try: os.killpg(p.pid, signal.SIGKILL)
     except ProcessLookupError: pass              # it has ended, and left nothing running
@@ -110,7 +113,7 @@ rc = p.wait()
 stop()                                           # what the command left running
 after = stamp()
 wrote = sorted(os.path.relpath(f, place) for f in {*before, *after} if before.get(f) != after.get(f))
-sys.stdout.write("\n\0bosun-away " + json.dumps({"rc": rc, "wrote": wrote[:5]})); sys.stdout.flush()
+sys.stdout.write("\n\0bosun-away " + json.dumps({"rc": rc, "wrote": [w for w in wrote if not any(w.startswith(d) for d in job["drop"])][:5]})); sys.stdout.flush()
 os._exit(0)
 '''
 
@@ -151,10 +154,38 @@ def names(root):
     return sorted(out)
 
 
+def window():
+    """The variables of the agent window the command came from, or else of the oldest process of this user above it."""
+    pid, found = os.getppid(), {}
+    while pid > 1:
+        try:
+            raw = pathlib.Path(f"/proc/{pid}/environ").read_bytes()
+        except PermissionError:                  # another user's: the window is below it
+            break
+        found = dict(os.fsdecode(x).split("=", 1) for x in raw.split(b"\0") if b"=" in x)
+        name, _, rest = pathlib.Path(f"/proc/{pid}/stat").read_text().partition("(")[2].rpartition(")")
+        if re.match("claude|codex|agy", name):
+            break
+        pid = int(rest.split()[1])
+    return found
+
+
+def asked():
+    """The variables set for this command alone, such as PYTHONPATH: without them it would be another check there."""
+    start = window()
+    new = {k: v for k, v in os.environ.items() if start.get(k) != v and not THEIRS.fullmatch(k)}
+    path = [d for d in (new.pop("PATH", None) or start.get("PATH", "")).split(":") if d not in start.get("PATH", "").split(":") and "/.claude/" not in d]
+    if path:
+        raise Here(f"it brings programs of its own ({path[0] or "."})")
+    if secret := [k for k in new if re.search("PASS|PWD|TOKEN|SECRET|KEY|CREDENTIAL|AUTH|DSN", k, re.IGNORECASE) or "://" in new[k] and "@" in new[k]]:
+        raise Here(f"{secret[0]} may be a password")
+    return new
+
+
 def ssh_command():
     control = STATE / "ssh"
     control.mkdir(parents=True, exist_ok=True, mode=0o700)
-    return ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=4", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
+    return [os.environ.get("BOSUN_AWAY_SSH") or "ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=4", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
             "-o", "ControlMaster=auto", "-o", f"ControlPath={control}/%C", "-o", "ControlPersist=120"]
 
 
@@ -194,7 +225,7 @@ def line(pipe):
     return out
 
 
-def far(host, roots, cwd, command, limit):
+def far(host, roots, cwd, command, extra, drop, limit):
     """The command's output there, as (stdout, stderr), or Here with the reason."""
     ssh = ssh_command()
     rel = [placed(r) for r in roots]
@@ -210,7 +241,7 @@ def far(host, roots, cwd, command, limit):
         late = threading.Timer(limit, p.kill)
         late.start()
         try:
-            job = {"roots": rel, "cwd": shlex.quote(placed(cwd)), "command": shlex.join(command)}
+            job = {"roots": rel, "cwd": shlex.quote(placed(cwd)), "command": shlex.join(command), "env": extra, "drop": [f"{rel[0]}/{d.strip('/')}/" for d in drop]}
             try:
                 p.stdin.write(json.dumps(job).encode() + b"\n")
                 p.stdin.flush()
@@ -270,6 +301,8 @@ def main(argv):
     ap = argparse.ArgumentParser(prog="bosun away", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--with", dest="also", action="append", default=[], metavar="FOLDER",
                     help="another checkout the command reads, such as ../SDK, copied beside this one")
+    ap.add_argument("--drop", action="append", default=[], metavar="FOLDER",
+                    help="a folder of the checkout, such as build, where the command only refreshes caches: what it writes there is lost")
     ap.add_argument("command", nargs=argparse.REMAINDER)
     a = ap.parse_args(argv)
     command = a.command[1:] if a.command[:1] == ["--"] else a.command
@@ -284,11 +317,12 @@ def main(argv):
         roots = list(dict.fromkeys(checkout(f) for f in [cwd, *a.also]))
         if any(x in y.parents for x in roots for y in roots):
             raise Here("one checkout is inside the other")
-        key = f"{cwd}: {shlex.join(command)}"
+        extra = asked()
+        key = f"{cwd}: {' '.join([*(f'{k}={shlex.quote(v)}' for k, v in sorted(extra.items())), shlex.join(command), *(f'[drop {d}]' for d in a.drop)])}"
         keep = past(key)
         if keep:
             raise Here(f"{keep}, on an earlier run")
-        out, errors = far(host, roots, cwd, command, float(os.environ.get("BOSUN_AWAY_MAX_S") or 1800))
+        out, errors = far(host, roots, cwd, command, extra, a.drop, float(os.environ.get("BOSUN_AWAY_MAX_S") or 1800))
         sys.stdout.buffer.write(out)
         sys.stdout.flush()
         sys.stderr.buffer.write(errors)
