@@ -9,7 +9,7 @@ an exit 0 there is taken as the answer. The command runs here, as if `bosun away
 - the folder is in no Git checkout;
 - the command failed there, or skipped tests there: a tool may be missing;
 - the command wrote into the checkout there: nothing is copied back;
-- there was no answer within BOSUN_AWAY_MAX_S seconds (1800).
+- there was no answer within BOSUN_AWAY_MAX_S seconds (240): it is for the small checks that add up.
 
 A command that didn't pass there and passes here can't work there: it is remembered, and runs here straight away for a week.
 One that has shown it takes over a minute waits for its turn here with `bosun run`, as any full suite does.
@@ -34,6 +34,8 @@ STATE = pathlib.Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state") 
 LOG = STATE / "away.jsonl"
 KEEP_HERE_S = 7 * 24 * 3600
 LONG_S = float(os.environ.get("BOSUN_AWAY_LONG_S") or 60)
+# On 2026-12-23, 34 of 35 checks that passed there took under 200 s, and the longer ones cost most of the time that was lost.
+MAX_S = float(os.environ.get("BOSUN_AWAY_MAX_S") or 240)
 # What a .git folder holds for one checkout alone (gitrepository-layout, "worktrees").
 OWN = ("HEAD", "ORIG_HEAD", "FETCH_HEAD", "MERGE_*", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_*", "AUTO_MERGE", "SQUASH_MSG",
        "COMMIT_EDITMSG", "index", "config.worktree", "logs/HEAD", "rebase-*", "sequencer", "refs/bisect", "refs/rewritten",
@@ -363,7 +365,7 @@ def main(argv):
         keep, longest = past(key)
         if keep:
             raise Here(f"{keep}, on an earlier run")
-        out, errors = far(host, roots, cwd, command, extra, a.drop, float(os.environ.get("BOSUN_AWAY_MAX_S") or 1800))
+        out, errors = far(host, roots, cwd, command, extra, a.drop, MAX_S)
         sys.stdout.buffer.write(out)
         sys.stdout.flush()
         sys.stderr.buffer.write(errors)
