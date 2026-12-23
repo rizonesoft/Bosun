@@ -11,20 +11,27 @@ same there. Commands, with the words and exit codes of bosun.exe:
     config set <name> <value>
 
 A slot is a kernel lock on a file, so it frees itself when its holder dies, however it dies: the JSON beside it only
-says who that is. Every look at the queue is made under one more lock, held for that look alone.
+says who that is. As with bosun.exe the holder is this process, so killing it alone frees the slot under a live job. Every look at the queue is made under one more lock, held for that look alone.
 """
 import fcntl
 import json
 import os
+import pwd
 import re
 import select
 import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import quote
 
 DEFAULTS = {"slots": 2, "min_avail_mb": 0, "max_wait_s": 900, "min_guest_mb": 3072}
-CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "bosun" / "slots.json"
+# From the account, never from HOME or XDG_*: a shell and a service differ in those, and two folders are two queues.
+# BOSUN_SLOTS_HOME is for the tests.
+HOME = Path(os.environ.get("BOSUN_SLOTS_HOME") or pwd.getpwuid(os.getuid()).pw_dir)
+CONFIG = HOME / ".config" / "bosun" / "slots.json"
+MOST_SLOTS = 64
+SILENT_S = 15  # a waiter looks twice a second: one that has not for this long is frozen, and is passed over
 VALUED = {"--slots", "--min-avail-mb", "--ns", "--max-wait", "--min-guest-mb", "--side", "--label", "--repo",
           "--queued-at-ms", "--guest-pid", "--guest-distro", "--guest-avail-mb", "--guest-total-mb", "--guest-cpu-pct",
           "--wsl-logger"}
@@ -59,7 +66,7 @@ def whole(value, name):
 def saved():
     try:
         data = json.loads(CONFIG.read_text(encoding="utf-8"))
-        return {**DEFAULTS, **{k: v for k, v in data.items() if k in DEFAULTS and type(v) is int and v >= 0}}
+        return {**DEFAULTS, **{k: v for k, v in data.items() if k in DEFAULTS and type(v) is int and v >= (k == "slots")}}
     except FileNotFoundError:
         return dict(DEFAULTS)
     except (OSError, ValueError, AttributeError) as error:
@@ -69,7 +76,10 @@ def saved():
 
 def limits(opts):
     conf = saved()
-    return {"slots": max(1, whole(opts.get("--slots", conf["slots"]), "--slots")),
+    slots = whole(opts.get("--slots", conf["slots"]), "--slots")
+    if not 1 <= slots <= MOST_SLOTS:
+        fail(f"--slots must be from 1 to {MOST_SLOTS}")
+    return {"slots": slots,
             "min_avail_mb": whole(opts.get("--min-avail-mb", conf["min_avail_mb"]), "--min-avail-mb"),
             "max_wait_s": whole(opts.get("--max-wait", conf["max_wait_s"]), "--max-wait"),
             "min_guest_mb": whole(opts.get("--min-guest-mb", conf["min_guest_mb"]), "--min-guest-mb")}
@@ -98,8 +108,7 @@ class Queue:
     """One namespace's slots and waiters. Use it as a context manager: inside, no other process looks or moves."""
 
     def __init__(self, ns):
-        base = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/tmp/bosun-{os.getuid()}")
-        self.folder = base / "bosun" / re.sub(r"[^A-Za-z0-9._-]", lambda m: f"%{ord(m[0]):x}", ns or "Bosun")
+        self.folder = HOME / ".local" / "state" / "bosun" / quote(ns or "Bosun", safe="").replace(".", "%2E")
         self.folder.mkdir(parents=True, exist_ok=True, mode=0o700)
 
     def __enter__(self):
@@ -138,8 +147,20 @@ class Queue:
                 lock.unlink(missing_ok=True)
                 free.close()
             else:
-                found.append(self.record(lock))
+                try:
+                    silent = time.time() - lock.stat().st_mtime
+                except FileNotFoundError:
+                    continue
+                found.append({**self.record(lock), "frozen": silent > SILENT_S})
         return found
+
+    @staticmethod
+    def place_for(job, busy):
+        """The slot `job` can take now, or None: a free one within its own limit, with the memory it asks for."""
+        free = [i for i in range(job.get("slots", 1)) if i not in busy]
+        room = (not busy and not job.get("or_skip")) or \
+            (memory_mb("MemAvailable") or 0) >= job.get("min_avail_mb", 0)
+        return free[0] if free and room else None
 
     @staticmethod
     def in_order(waiting, busy):
@@ -177,9 +198,11 @@ def acquire(argv):
     opts = options(argv)
     limit = limits(opts)
     queued = whole(opts.get("--queued-at-ms", int(time.time() * 1000)), "--queued-at-ms")
+    queued = min(queued, int(time.time() * 1000))
     job = {"pid": os.getpid(), "queued_at_ms": queued, "command": opts.get("--label", ""), "repo": opts.get("--repo"),
            "side": opts.get("--side", "linux"), "guest_pid": whole(opts.get("--guest-pid", 0), "--guest-pid") or None,
-           "agent_session": os.environ.get("CLAUDE_CODE_SESSION_ID"), "min_guest_mb": limit["min_guest_mb"]}
+           "agent_session": os.environ.get("CLAUDE_CODE_SESSION_ID"), "min_guest_mb": limit["min_guest_mb"],
+           "slots": limit["slots"], "min_avail_mb": limit["min_avail_mb"], "or_skip": "--or-skip" in opts}
     # The wait is counted from the shim's own start, on a clock that a changed time of day does not move.
     spent = min(max(0.0, time.time() - queued / 1000), 60.0)
     deadline = time.monotonic() - spent + limit["max_wait_s"] if limit["max_wait_s"] else None
@@ -192,14 +215,15 @@ def acquire(argv):
     try:
         while True:
             with queue:
+                os.utime(ticket_path)
                 busy = queue.holders()
-                first = (queue.in_order(queue.waiters(), busy) or [job])[0].get("pid") == os.getpid()
-                free = [i for i in range(limit["slots"]) if i not in busy]
-                room = (not busy and "--or-skip" not in opts) or \
-                    (memory_mb("MemAvailable") or 0) >= limit["min_avail_mb"]
-                if first and free and room:
+                # A waiter that can't start now, for memory or its own lower limit, holds up nobody behind it.
+                able = [w for w in queue.in_order(queue.waiters(), busy)
+                        if not w.get("frozen") and queue.place_for(w, busy) is not None]
+                if able and able[0].get("pid") == os.getpid():
+                    index = queue.place_for(job, busy)
                     job["acquired_at"] = time.time()
-                    slot = queue.take(free[0], job)
+                    slot = queue.take(index, job) if index is not None else None
                     if slot:
                         ticket_path.unlink(missing_ok=True)
                         ticket.close()
@@ -221,7 +245,7 @@ def acquire(argv):
             ticket.close()
     if slot is None:
         return 0
-    print(f"acquired {free[0]}", flush=True)
+    print(f"acquired {index}", flush=True)
     # The pipe is the job: held open while it runs, and closed by its end or its death.
     while True:
         line = stdin_line(buffer, None)
@@ -291,12 +315,15 @@ def config(argv):
             print(f"{name}={conf[name]}")
         return 0
     if argv[:1] == ["set"] and len(argv) == 3 and argv[1] in DEFAULTS:
-        conf = {**saved(), argv[1]: whole(argv[2], argv[1])}
-        if not 1 <= conf["slots"] <= 64:
-            fail("slots must be from 1 to 64")
+        value = whole(argv[2], argv[1])
+        if argv[1] == "slots" and not 1 <= value <= MOST_SLOTS:
+            fail(f"slots must be from 1 to {MOST_SLOTS}")
         CONFIG.parent.mkdir(parents=True, exist_ok=True)
-        CONFIG.with_suffix(".tmp").write_text(json.dumps(conf, indent=2) + "\n", encoding="utf-8")
-        CONFIG.with_suffix(".tmp").replace(CONFIG)
+        with open(CONFIG.with_suffix(".lock"), "a", encoding="utf-8") as alone:  # two at once would lose one change
+            fcntl.flock(alone, fcntl.LOCK_EX)
+            CONFIG.with_suffix(".tmp").write_text(json.dumps({**saved(), argv[1]: value}, indent=2) + "\n",
+                                                  encoding="utf-8")
+            CONFIG.with_suffix(".tmp").replace(CONFIG)
         return 0
     fail("usage: bosun config get [name ...] | set <name> <value>")
 

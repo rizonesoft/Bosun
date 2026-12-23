@@ -2,6 +2,7 @@
 behind. The shim's own behaviour over it is wsl/queue_test.sh. Linux only."""
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -18,7 +19,7 @@ class SlotsTest(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name)
-        self.env = {**os.environ, "XDG_RUNTIME_DIR": folder.name, "XDG_CONFIG_HOME": folder.name}
+        self.env = {**os.environ, "BOSUN_SLOTS_HOME": folder.name}
 
     def ask(self, *args):
         return subprocess.run([sys.executable, str(SLOTS), *args], env=self.env, capture_output=True, text=True,
@@ -88,6 +89,40 @@ class SlotsTest(unittest.TestCase):
         self.assertEqual(self.job("/a").stdout.readline(), "acquired 0\n")
         self.assertEqual(self.job("/b", "--max-wait", "1").stdout.readline(), "acquired -1\n")
         self.assertEqual(self.job("/b", "--max-wait", "1", "--or-skip").stdout.readline(), "skipped\n")
+
+    def test_a_waiter_that_cannot_start_holds_up_nobody(self):
+        self.job("/huge", "--or-skip", "--min-avail-mb", "99999999", "--max-wait", "0")
+        self.queued(1)
+        self.assertEqual(self.job("/small").stdout.readline(), "acquired 0\n")
+
+    def test_a_frozen_waiter_is_passed_over(self):
+        holder = self.job("/a")
+        self.assertEqual(holder.stdout.readline(), "acquired 0\n")
+        frozen = self.job("/b", "--max-wait", "0")
+        self.queued(1)
+        frozen.send_signal(signal.SIGSTOP)
+        for ticket in self.root.rglob("wait-*.lock"):
+            os.utime(ticket, (1, 1))  # as if it had been silent for long
+        after = self.job("/c")
+        self.queued(2)
+        holder.stdin.close()
+        self.assertEqual(after.stdout.readline(), "acquired 0\n")
+
+    def test_the_queue_is_the_accounts_whatever_the_environment_says(self):
+        self.assertEqual(self.job("/a").stdout.readline(), "acquired 0\n")
+        self.env.update(XDG_RUNTIME_DIR="/nowhere", XDG_CONFIG_HOME="/nowhere", HOME="/nowhere")
+        self.assertTrue(self.status()["slots"][0]["busy"])
+
+    def test_wild_values_are_refused_or_tamed(self):
+        self.assertEqual(self.ask("acquire", "--slots", "999999999999999").returncode, 64)
+        self.assertEqual(self.job("/a", "--queued-at-ms", "999999999999999").stdout.readline(), "acquired 0\n")
+        self.assertTrue(self.status()["slots"][0]["holder"]["started_at"])
+
+    def test_two_changes_at_once_both_stay(self):
+        change = [("slots", "5"), ("max_wait_s", "60"), ("min_guest_mb", "10"), ("min_avail_mb", "20")]
+        for proc in [subprocess.Popen([sys.executable, str(SLOTS), "config", "set", *c], env=self.env) for c in change]:
+            self.assertEqual(proc.wait(timeout=10), 0)
+        self.assertEqual(set(self.ask("config", "get").stdout.split()), {"=".join(c) for c in change})
 
     def test_saved_limits_are_used_and_bad_ones_refused(self):
         self.assertEqual(self.ask("config", "set", "slots", "3").returncode, 0)
