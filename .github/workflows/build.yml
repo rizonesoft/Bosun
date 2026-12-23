@@ -202,6 +202,8 @@ jobs:
           BOSUN_SCRATCH="$d" python3 -B tests/test_bosun_log.py
       - name: Slot service tests (a machine without Windows)
         run: python3 -B tests/test_slots.py
+      - name: Checks sent to another machine
+        run: python3 -B tests/test_away.py
       # The leak guard's missing-tool refusal names the Linux install (D00 T05 §4); ubuntu-latest has pwsh and no gitleaks.
       - name: Leak guard without gitleaks on Linux
         run: pwsh tests/linux/leak_scan_missing_tool_test.ps1

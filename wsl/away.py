@@ -1,0 +1,301 @@
+#!/usr/bin/env python3
+"""bosun away -- <command>: runs a read-only check of this checkout on another Linux machine, and here when that is in doubt.
+
+BOSUN_AWAY_HOST in ~/.config/bosun/env names the machine (an ssh name that needs no password). The checkout is copied into
+a place there that no other job uses: every file git tracks or would add, and .git, never an ignored file or a .env. Only
+an exit 0 there is taken as the answer. The command runs here, as if `bosun away` were not in front of it, when:
+
+- no machine is named, it can't be reached, or it is busy;
+- the folder is no plain checkout under the home folder (a linked worktree keeps its .git elsewhere);
+- the command failed there, or skipped tests there: a tool may be missing;
+- the command wrote into the checkout there: nothing is copied back;
+- there was no answer within BOSUN_AWAY_MAX_S seconds (1800).
+
+A command that didn't pass there and passes here can't work there: it is remembered, and runs here straight away for a week.
+"""
+import argparse
+import ctypes
+import json
+import os
+import pathlib
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+HOME = pathlib.Path.home()
+STATE = pathlib.Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state") / "bosun"
+LOG = STATE / "away.jsonl"
+KEEP_HERE_S = 7 * 24 * 3600
+MARK = b"\n\0bosun-away "
+SKIPS = re.compile(rb"skipped\s*[=:]\s*[1-9]|[1-9]\d* (tests? )?skipped", re.IGNORECASE)
+
+# What runs on the other machine. It holds a place for as long as this side's pipe is open, and a closed pipe stops the job:
+# the caller may be killed at any time, and its job must not live on.
+FAR = r'''
+import fcntl, json, os, pathlib, shutil, signal, subprocess, sys, threading
+base = pathlib.Path.home() / ".cache/bosun-away"
+base.mkdir(parents=True, exist_ok=True)
+def say(**kv):
+    sys.stdout.write(json.dumps(kv) + "\n"); sys.stdout.flush()
+job = json.loads(sys.stdin.readline())
+free = [int(l.split()[1]) // 1024 for l in open("/proc/meminfo") if l.startswith("MemAvailable")][0]
+if os.getloadavg()[0] > float(os.environ.get("BOSUN_AWAY_MAX_LOAD") or os.cpu_count() * 1.25) or free < 1500:
+    say(busy="its processor or memory is full"); sys.exit()
+for n in range(max(1, os.cpu_count() - 1)):
+    lock = open(base / f"{n}.lock", "w")
+    try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB); break
+    except OSError: lock.close()
+else:
+    say(busy="every place is taken"); sys.exit()
+os.set_inheritable(lock.fileno(), False)
+place = base / str(n)
+roots = [place / r for r in job["roots"]]
+# Only this job's checkouts stand in the place. An earlier job's are put aside, so no check can pass on an old copy of a
+# checkout it wasn't given, and the next job that needs one copies only what changed.
+aside, standing = base / f"{n}.aside", base / f"{n}.roots"
+aside.mkdir(exist_ok=True)
+for old in json.loads(standing.read_text()) if standing.exists() else []:
+    if (place / old).is_dir():
+        shutil.rmtree(aside / old.replace("/", "%"), ignore_errors=True)
+        (place / old).rename(aside / old.replace("/", "%"))
+if place.exists(): shutil.rmtree(place)
+standing.write_text(json.dumps(job["roots"]))
+for name, r in zip(job["roots"], roots):
+    r.parent.mkdir(parents=True, exist_ok=True)
+    kept = aside / name.replace("/", "%")
+    kept.rename(r) if kept.exists() else r.mkdir()
+say(place=str(place))
+line = sys.stdin.readline()
+if not line: sys.exit()
+wanted = [set(names) for names in json.loads(line)]
+CACHES = {"__pycache__", ".pytest_cache", ".ruff_cache"}
+def files(root):
+    for d, dirs, names in os.walk(root):
+        dirs[:] = [x for x in dirs if x not in CACHES and not (d == str(root) and x == ".git")]
+        for x in names + [x for x in dirs if os.path.islink(os.path.join(d, x))]: yield os.path.join(d, x)
+for root, names in zip(roots, wanted):           # what an earlier job left, or was deleted since
+    # Python takes a cached module for the source it came from by whole seconds and size, so none is kept.
+    for d, dirs, _ in os.walk(root):
+        for x in CACHES & set(dirs): shutil.rmtree(os.path.join(d, x)); dirs.remove(x)
+    for f in list(files(root)):
+        if os.path.relpath(f, root) not in names: os.unlink(f)
+def stamp():
+    seen = {}
+    for root in roots:
+        git = [os.path.join(d, x) for d, _, xs in os.walk(root / ".git/refs") for x in xs]
+        for f in [*files(root), *git, str(root / ".git/HEAD"), str(root / ".git/config")]:
+            try: s = os.lstat(f)
+            except OSError: continue
+            seen[f] = (s.st_mtime_ns, s.st_size, s.st_mode)
+    return seen
+before = stamp()
+p = subprocess.Popen(["bash", "-lc", "cd " + job["cwd"] + " && " + job["command"]], cwd=place, stdin=subprocess.DEVNULL, start_new_session=True)
+def stop(*_):
+    try: os.killpg(p.pid, signal.SIGKILL)
+    except ProcessLookupError: pass              # it has ended, and left nothing running
+threading.Thread(target=lambda: (sys.stdin.read(), stop()), daemon=True).start()
+signal.signal(signal.SIGTERM, stop); signal.signal(signal.SIGHUP, stop)
+rc = p.wait()
+stop()                                           # what the command left running
+after = stamp()
+wrote = sorted(os.path.relpath(f, place) for f in {*before, *after} if before.get(f) != after.get(f))
+sys.stdout.write("\n\0bosun-away " + json.dumps({"rc": rc, "wrote": wrote[:5]})); sys.stdout.flush()
+os._exit(0)
+'''
+
+
+def git(root, *args):
+    return subprocess.run(["git", "-C", str(root), *args], capture_output=True, check=True).stdout
+
+
+def checkout(folder):
+    """The checkout that holds a folder, or why it can't be sent."""
+    try:
+        root = pathlib.Path(os.fsdecode(git(folder, "rev-parse", "--show-toplevel").rstrip(b"\n"))).resolve()
+    except (OSError, subprocess.CalledProcessError):
+        raise Here(f"{folder} is in no git checkout") from None
+    if not (root / ".git").is_dir():
+        raise Here("a linked worktree keeps its .git elsewhere")
+    if re.search(rb"://[^/\s]*:[^/\s]*@|^[^=]*(pass|token|secret|extraheader)[^=]*=", git(root, "config", "--local", "--list"), re.IGNORECASE | re.MULTILINE):
+        raise Here("its git config holds a password")
+    if HOME.resolve() not in root.parents:
+        raise Here("the checkout is outside the home folder")
+    return root
+
+
+class Here(Exception):
+    """Why the command runs here."""
+
+
+def names(root):
+    """Every file git tracks or would add that is there now. A .env stays home even where nothing ignores it."""
+    out = []
+    for raw in set(git(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard").split(b"\0")) - {b""}:
+        name = os.fsdecode(raw)
+        base = os.path.basename(name)
+        secret = base == ".env" or base.startswith(".env.") and not base.endswith((".example", ".sample"))
+        path = root / name
+        if not secret and (path.is_symlink() or path.is_file()):
+            out.append(name)
+    return sorted(out)
+
+
+def ssh_command():
+    control = STATE / "ssh"
+    control.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=4", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
+            "-o", "ControlMaster=auto", "-o", f"ControlPath={control}/%C", "-o", "ControlPersist=120"]
+
+
+def past(key):
+    """Why this command must run here, when it couldn't work there in the last week."""
+    here = None
+    for text in LOG.read_text(encoding="utf-8").splitlines() if LOG.exists() else ():
+        r = json.loads(text)
+        if r.get("key") == key and time.time() - r["time"] < KEEP_HERE_S:
+            here = r.get("keep_here", here)
+    return here
+
+
+def note(**kv):
+    STATE.mkdir(parents=True, exist_ok=True)
+    if LOG.exists() and LOG.stat().st_size > 2_000_000:
+        LOG.replace(LOG.with_suffix(".old.jsonl"))
+    with LOG.open("a", encoding="utf-8") as f:
+        f.write(json.dumps({"time": time.time(), **kv}) + "\n")
+
+
+def die_with_parent():
+    """In a child, before its command starts: a caller that is killed outright takes the command with it."""
+    ctypes.CDLL(None).prctl(1, signal.SIGKILL)   # PR_SET_PDEATHSIG
+
+
+def line(pipe):
+    out = b""
+    while (byte := pipe.read(1)) and byte != b"\n":
+        out += byte
+    return out
+
+
+def far(host, roots, cwd, command, limit):
+    """The command's output there, as (stdout, stderr), or Here with the reason."""
+    ssh = ssh_command()
+    home = HOME.resolve()
+    rel = [str(r.relative_to(home)) for r in roots]
+    end = time.monotonic() + limit
+
+    def left():                                  # a copy ends before the place it writes to is given up
+        if (s := end - time.monotonic() - 2) <= 0:
+            raise Here("the copy took too long")
+        return s
+    with tempfile.TemporaryFile() as err:
+        p = subprocess.Popen([*ssh, host, "python3 -I -c " + shlex.quote(FAR)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err,
+                             bufsize=0)
+        late = threading.Timer(limit, p.kill)
+        late.start()
+        try:
+            job = {"roots": rel, "cwd": shlex.quote(str(cwd.relative_to(home))), "command": shlex.join(command)}
+            try:
+                p.stdin.write(json.dumps(job).encode() + b"\n")
+                p.stdin.flush()
+            except BrokenPipeError:              # ssh has given up already: the empty answer below says so
+                p.stdin = None
+            answer = json.loads(line(p.stdout) or b'{"busy": "it can\'t be reached"}')
+            if "busy" in answer:
+                raise Here(f"{host}: {answer['busy']}")
+            lists = [names(r) for r in roots]
+            for root, where, files in zip(roots, rel, lists):
+                to = f"{host}:{shlex.quote(answer['place'] + '/' + where)}/"
+                copy = ["rsync", "-a", "--modify-window=-1", "-e", shlex.join(ssh)]
+                a = subprocess.run([*copy, "--from0", "--files-from=-", f"{root}/", to], input=b"\0".join(map(os.fsencode, files)),
+                                   capture_output=True, check=False, timeout=left(), preexec_fn=die_with_parent)
+                b = subprocess.run([*copy, "--delete", "--exclude=*.lock", "--exclude=/worktrees", f"{root}/.git/", f"{to}.git/"],
+                                   capture_output=True, check=False, timeout=left(), preexec_fn=die_with_parent)
+                if a.returncode or b.returncode:
+                    raise Here("the copy failed: " + os.fsdecode((a.stderr + b.stderr).strip()[-150:]))
+            p.stdin.write(json.dumps(lists).encode() + b"\n")
+            p.stdin.flush()
+            out, mark, end = b"".join(iter(lambda: p.stdout.read(1 << 20), b"")).rpartition(MARK)
+            if not mark:
+                raise Here(f"{host}: no answer")
+            result = json.loads(end)
+        except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+            raise Here(f"{host}: {type(e).__name__}") from None
+        finally:
+            late.cancel()
+            p.kill()
+            p.wait()
+        err.seek(0)
+        errors = err.read()
+    if result["wrote"]:
+        raise Unfit(f"it writes files ({', '.join(result['wrote'][:3])})")
+    if result["rc"]:
+        note(host=host, command=shlex.join(command), said=os.fsdecode((out + errors)[-600:]))  # which tool is missing
+        raise Unfit(f"exit {result['rc']} there")
+    if SKIPS.search(out + errors):               # which tests, and whether they'd be skipped here too, isn't known
+        raise Unfit("tests skipped there")
+    return out, errors
+
+
+class Unfit(Here):
+    """The command itself did not do there what it does here."""
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(prog="bosun away", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--with", dest="also", action="append", default=[], metavar="FOLDER",
+                    help="another checkout the command reads, such as ../SDK, copied beside this one")
+    ap.add_argument("command", nargs=argparse.REMAINDER)
+    a = ap.parse_args(argv)
+    command = a.command[1:] if a.command[:1] == ["--"] else a.command
+    if not command:
+        ap.error("name a command after --")
+    host = os.environ.get("BOSUN_AWAY_HOST", "")
+    began, key, unfit = time.time(), None, None
+    try:
+        if not host:
+            raise Here("no machine is named (BOSUN_AWAY_HOST)")
+        cwd = pathlib.Path.cwd().resolve()
+        roots = list(dict.fromkeys(checkout(f) for f in [cwd, *a.also]))
+        if any(x in y.parents for x in roots for y in roots):
+            raise Here("one checkout is inside the other")
+        key = f"{cwd}: {shlex.join(command)}"
+        keep = past(key)
+        if keep:
+            raise Here(f"{keep}, on an earlier run")
+        out, errors = far(host, roots, cwd, command, float(os.environ.get("BOSUN_AWAY_MAX_S") or 1800))
+        sys.stdout.buffer.write(out)
+        sys.stdout.flush()
+        sys.stderr.buffer.write(errors)
+        print(f"[bosun] passed on {host} in {time.time() - began:.0f} s", file=sys.stderr)
+        note(key=key, passed=True, seconds=round(time.time() - began, 1))
+        return 0
+    except Here as e:
+        print(f"[bosun] runs here: {e}", file=sys.stderr, flush=True)
+        unfit = str(e) if isinstance(e, Unfit) else None
+        if key:
+            note(key=key, passed=False, why=str(e), seconds=round(time.time() - began, 1))
+    if not unfit:
+        try:
+            os.execvp(command[0], command)
+        except OSError as e:
+            print(f"[bosun] {command[0]}: {e.strerror}", file=sys.stderr)
+            return 127
+    # It did not pass there. Its answer here is the answer, and says whether it is worth sending again.
+    try:
+        rc = subprocess.run(command, check=False, preexec_fn=die_with_parent).returncode
+    except OSError as e:
+        print(f"[bosun] {command[0]}: {e.strerror}", file=sys.stderr)
+        return 127
+    if rc == 0:
+        note(key=key, keep_here=unfit)           # it works here and not there
+    return rc if rc >= 0 else 128 - rc
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

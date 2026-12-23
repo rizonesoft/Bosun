@@ -17,6 +17,14 @@ if [ -n "${CLAUDE_CODE_SESSION_ID:-}" ]; then
   case ":${WSLENV:-}:" in *:CLAUDE_CODE_SESSION_ID:*) ;; *) export WSLENV="${WSLENV:+$WSLENV:}CLAUDE_CODE_SESSION_ID" ;; esac
 fi
 MAX_WRITE_GB="${BOSUN_MAX_WRITE_GB:-100}"
+# A read-only check for the other machine: it takes no slot here, and runs here when that machine can't answer for it.
+if [ "${1:-}" = "away" ]; then
+  shift
+  away="$(dirname "$(readlink -f "$0")")/away.py"
+  [ -f "$away" ] || away="$HOME/.local/share/bosun/away.py"
+  [ -n "${BOSUN_AWAY_HOST:-}" ] && export BOSUN_AWAY_HOST
+  exec python3 -I "$away" "$@"
+fi
 
 guest_avail_mb() { awk '/^MemAvailable:/ {print int($2/1024)}' /proc/meminfo; }
 # A whole number read as bosun.exe reads one (dm::parse_count): digits only, leading zeros allowed, at most $4, put
