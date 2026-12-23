@@ -14,7 +14,7 @@ SSH = """#!/bin/bash
 while [ $# -gt 0 ]; do case "$1" in -o) shift 2 ;; -*) shift ;; *) break ;; esac; done
 [ "$1" = down ] && exit 255
 shift
-cd "$FAR_HOME" && HOME="$FAR_HOME" THERE=1 BOSUN_AWAY_MAX_LOAD=9999 exec bash -c "$*"
+cd "FAR" && unset PYTHONPATH && HOME="FAR" THERE=1 BOSUN_AWAY_MAX_LOAD=9999 exec bash -c "$*"
 """
 
 
@@ -28,9 +28,9 @@ class Away(unittest.TestCase):
         for d in (self.repo, self.far, self.top / "bin"):
             d.mkdir(parents=True)
         fake = self.top / "bin/ssh"
-        fake.write_text(SSH)
+        fake.write_text(SSH.replace("FAR", str(self.far)))
         fake.chmod(0o755)
-        self.env = {**os.environ, "HOME": str(self.home), "FAR_HOME": str(self.far), "BOSUN_AWAY_SSH": str(fake),
+        self.env = {**os.environ, "HOME": str(self.home), "BOSUN_AWAY_SSH": str(fake),
                     "BOSUN_AWAY_HOST": "far", "XDG_STATE_HOME": str(self.home / "state"), "BOSUN_AWAY_TMP": str(self.top)}
         self.env.pop("THERE", None)
         self.git("init", "-q")
@@ -72,7 +72,7 @@ class Away(unittest.TestCase):
         temp = self.top / "far-tmp"
         temp.mkdir()
         r = self.away('f=$(mktemp -d) && touch $f/x && chmod 500 $f && echo $f ${THERE:-here}', BOSUN_AWAY_TMP=str(temp))
-        self.assertTrue(r.stdout.startswith(f"{temp}/bosun-away-{os.getuid()}-0/"), r.stdout + r.stderr)
+        self.assertTrue(r.stdout.startswith(f"{temp}/bosun-away-"), r.stdout + r.stderr)
         self.assertTrue(r.stdout.endswith(" 1\n"), r.stdout)
         self.assertEqual(list(temp.iterdir()), [])
 
@@ -163,10 +163,19 @@ class Away(unittest.TestCase):
         self.assertEqual(self.away("echo $PYTHONPATH ${THERE:-here}", PYTHONPATH="tests:tools").stdout, "tests:tools 1\n")
         self.assertIn("runs here: MY_TOKEN may be a password", self.away("true", MY_TOKEN="hunter2").stderr)
         self.assertIn("DATABASE_URL may be a password", self.away("true", DATABASE_URL="pg://me:hunter2@db/x").stderr)
+        self.assertIn("STORE may be a password", self.away("true", STORE="Account=a;AccountKey=hunter2").stderr)
+        self.assertIn("X_CONNECTION_STRING may be", self.away("true", X_CONNECTION_STRING="x").stderr)
         self.assertNotIn("hunter2", (self.home / "state/bosun/away.jsonl").read_text() if (self.home / "state/bosun/away.jsonl").exists() else "")
         self.assertIn("programs of its own (.)", self.away("true", PATH=f":{os.environ['PATH']}").stderr)
         r = self.away("true", PATH=f"{self.top}/bin:{os.environ['PATH']}")
         self.assertIn("runs here: it brings programs of its own", r.stderr)
+
+    def test_a_path_of_this_machine_runs_here(self):
+        for script, env in ((f"cat {self.repo}/a.txt", {}), ("cat a.txt", {"PYTHONPATH": f"tests:{self.repo}"})):
+            r = self.away(script, **env)
+            self.assertEqual(r.stdout, "one\n")
+            self.assertIn(f"runs here: it names {self.repo}", r.stderr)
+        self.assertIn("passed on far", self.away("/usr/bin/env true 2>/dev/null").stderr)
 
     def test_a_folder_of_caches_may_be_written(self):
         script = "mkdir -p build; echo x > build/cache; echo ${THERE:-here}"

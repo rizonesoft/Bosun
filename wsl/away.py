@@ -39,8 +39,13 @@ OWN = ("HEAD", "ORIG_HEAD", "FETCH_HEAD", "MERGE_*", "CHERRY_PICK_HEAD", "REVERT
        "COMMIT_EDITMSG", "index", "config.worktree", "logs/HEAD", "rebase-*", "sequencer", "refs/bisect", "refs/rewritten",
        "refs/worktree", "info/sparse-checkout")
 # Variables that belong to the window and the shell, not to the command.
-THEIRS = re.compile("_|HOME|PWD|OLDPWD|SHLVL|SHELL|COLORTERM|TERM|COLUMNS|LINES|WSLENV|GIT_EDITOR|NoDefaultCurrentDirectoryInExePath"
+THEIRS = re.compile("_|HOME|TMPDIR|PWD|OLDPWD|SHLVL|SHELL|COLORTERM|TERM|COLUMNS|LINES|WSLENV|GIT_EDITOR|NoDefaultCurrentDirectoryInExePath"
                     "|(BOSUN|CLAUDE|CODEX|AI_|COREPACK|XDG|SSH|TMUX|WT|VSCODE)_?.*")
+SECRET = re.compile("PASS|PWD|TOKEN|SECRET|KEY|CREDENTIAL|AUTH|DSN|CONN", re.IGNORECASE)
+SECRET_VALUE = re.compile("://[^/\\s]*@|(password|pwd|key|secret|token|signature|sig)\\s*=", re.IGNORECASE)
+# A path in a command or variable, and those that mean the same on both machines.
+PATH = re.compile(r"""(?:^|[\s:=,;>"'(])(/[^\s:,;"')]+)""")
+SYSTEM = ("/usr/", "/bin/", "/etc/", "/dev/", "/proc/", "/sys/", "/lib")
 MARK = b"\n\0bosun-away "
 SKIPS = re.compile(rb"skipped\s*[=:]\s*[1-9]|[1-9]\d* (tests? )?skipped", re.IGNORECASE)
 
@@ -108,7 +113,7 @@ def stamp():
 before = stamp()
 # Its own temporary folder, on the disk and emptied for each job: /tmp is often a small one in memory, and what the tests of
 # one job leave there (pytest keeps its last three runs) made every later check fail.
-temp = pathlib.Path(os.environ.get("BOSUN_AWAY_TMP") or "/var/tmp") / f"bosun-away-{os.getuid()}-{n}"
+temp = pathlib.Path(os.environ.get("BOSUN_AWAY_TMP") or "/var/tmp") / f"bosun-away-{base.stat().st_ino}-{n}"
 def empty():
     if not temp.exists(): return
     for d, _, _ in os.walk(temp): os.chmod(d, 0o700)   # a test may leave a folder nobody can write to
@@ -191,9 +196,16 @@ def asked():
     path = [d for d in (new.pop("PATH", None) or start.get("PATH", "")).split(":") if d not in start.get("PATH", "").split(":") and "/.claude/" not in d]
     if path:
         raise Here(f"it brings programs of its own ({path[0] or "."})")
-    if secret := [k for k in new if re.search("PASS|PWD|TOKEN|SECRET|KEY|CREDENTIAL|AUTH|DSN", k, re.IGNORECASE) or "://" in new[k] and "@" in new[k]]:
+    if secret := [k for k in new if SECRET.search(k) or SECRET_VALUE.search(new[k])]:
         raise Here(f"{secret[0]} may be a password")
     return new
+
+
+def only_here(texts):
+    """A path of this machine that a command names. There it is missing, or an old copy the check would pass on."""
+    for path in (p for t in texts for p in PATH.findall(t)):
+        if not path.startswith(SYSTEM) and os.path.exists(path):
+            raise Here(f"it names {path}: use a path relative to the checkout")
 
 
 def ssh_command():
@@ -346,6 +358,7 @@ def main(argv):
         if any(x in y.parents for x in roots for y in roots):
             raise Here("one checkout is inside the other")
         extra = asked()
+        only_here([*command, *extra.values()])
         key = f"{cwd}: {' '.join([*(f'{k}={shlex.quote(v)}' for k, v in sorted(extra.items())), shlex.join(command), *(f'[drop {d}]' for d in a.drop)])}"
         keep, longest = past(key)
         if keep:
