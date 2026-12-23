@@ -18,13 +18,20 @@ export const register: Register = on => {
     return next(here ? { ...e, text: undefined } : e)
   })
 
-  on('ui.render', { component: 'StatusLine' }, ($, e, next) => {
-    const own = e.props.text === null ? [] : e.props.text.split('\n')
+  on('ui.render', { component: 'StatusLine' }, async ($, e, next) => {
+    const own = e.props.text === null ? 0 : e.props.text.split('\n').length
     // Where the footer is short of rows, the person's own status line is what stays.
-    const lines = [...said]
-      .sort(([a], [b]) => a.localeCompare(b))
-      .slice(0, Math.max(0, e.props.maxRows - own.length))
-      .map(([name, text]) => `⏵⏵ ${name}: ${text}`)
-    return lines.length === 0 ? next(e) : next({ ...e, props: { ...e.props, text: [...lines, ...own].join('\n') } })
+    const lines = [...said].sort(([a], [b]) => a.localeCompare(b)).slice(0, Math.max(0, e.props.maxRows - own))
+    if (lines.length === 0) return next(e)
+    // The theme's own warning colour, which Claude Code gives these notices. The status line's text would be drawn dim.
+    const { Box, Text } = $.ui.resolve(e)
+    return (
+      <Box flexDirection="column">
+        {lines.map(([name, text]) => (
+          <Text key={name} color="warning" wrap="truncate-end">{`⏵⏵ ${name}: ${text}`}</Text>
+        ))}
+        {e.props.text === null ? null : await next(e)}
+      </Box>
+    )
   })
 }

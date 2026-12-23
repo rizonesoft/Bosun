@@ -11,7 +11,7 @@
     {
       "name": "footer",
       "source": "./mods/footer",
-      "description": "Every plugin's footer notice in a terminal starts with ⏵⏵ and a space, in place of Claude Code's ⚠."
+      "description": "Every plugin's footer notice in a terminal starts with ⏵⏵ and a space, in place of Claude Code's ⚠, in the same warning colour."
     }
   ]
 }
