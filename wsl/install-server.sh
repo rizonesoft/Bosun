@@ -12,8 +12,11 @@ share="$HOME/.local/share/bosun"
 mkdir -p "$HOME/.local/bin" "$HOME/.config/bosun" "$share"
 put() { install -m 755 "$1" "$2.new" && mv -f "$2.new" "$2"; }
 put "$here/slots.py" "$share/slots.py"
+put "$here/away.py" "$share/away.py"
 put "$here/enable-write-budget.sh" "$share/enable-write-budget.sh"
-printf 'BOSUN_EXE=%q\n' "$share/slots.py" > "$HOME/.config/bosun/env.new"
+# The machine `bosun away` uses is the owner's own line in this file, so installing again keeps it.
+away="$(grep '^BOSUN_AWAY_HOST=' "$HOME/.config/bosun/env" 2>/dev/null || true)"
+printf 'BOSUN_EXE=%q\n%s' "$share/slots.py" "${away:+$away$'\n'}" > "$HOME/.config/bosun/env.new"
 mv -f "$HOME/.config/bosun/env.new" "$HOME/.config/bosun/env"
 [ $# -eq 0 ] || "$share/slots.py" config set slots "$1"
 put "$here/bosun" "$HOME/.local/bin/bosun"
