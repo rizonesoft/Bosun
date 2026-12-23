@@ -69,6 +69,41 @@ $starts = foreach ($n in 1..4) { [uint64]((Get-Content -LiteralPath (Join-Path $
 $order = (1..4 | Sort-Object { $starts[$_ - 1] }) -join ','
 Check ($order -eq '1,2,3,4') "queued jobs start in the order they arrived (got $order)"
 
+# A repo that already runs a job leaves the next free slot to a repo that runs none, even when its second job came
+# first; with nobody else waiting it takes both. On 2026-12-23 one repo held both slots while four repos waited.
+function Repo-Job([string]$repo, [string]$file, [int]$ms) {
+  $env:CLAUDE_CODE_SESSION_ID = "test-$repo"  # each repo has a session of its own, as jobs of one session count as one repo's
+  Start-Process $bosun -ArgumentList 'run','--ns',$ns,'--slots','2','--min-avail-mb','0','--repo',$repo,'--',(Q $sleeper),(Q (Join-Path $work $file)),"$ms" -PassThru -WindowStyle Hidden
+}
+function Start-Of([string]$file) { [uint64]((Get-Content -LiteralPath (Join-Path $work $file) | Where-Object { $_ -like 'start*' } | Select-Object -First 1) -split ' ')[1] }
+$long = Repo-Job 'fair-a' 'fair-a1.txt' 9000
+$null = Wait-Until { Test-Path -LiteralPath (Join-Path $work 'fair-a1.txt') }
+$short = Repo-Job 'fair-a' 'fair-a2.txt' 3000
+Check (Wait-Until { Test-Path -LiteralPath (Join-Path $work 'fair-a2.txt') } 2500) 'one repo takes both slots while nobody else waits'
+$jobs = foreach ($n in @(1, 'fair-a', 'fair-a3.txt'), @(2, 'fair-b', 'fair-b1.txt')) {
+  Repo-Job $n[1] $n[2] 300
+  $null = Wait-Until { @(Records | Where-Object Name -like 'wait-*').Count -ge $n[0] }
+  Start-Sleep -Milliseconds 300  # past the waiter record, into the line's wait
+}
+@($long, $short) + $jobs | Wait-Process -Timeout 60
+Check ((Start-Of 'fair-b1.txt') -lt (Start-Of 'fair-a3.txt')) 'a freed slot goes to the repo that runs nothing, not to a second job of a busy one'
+Check ((Start-Of 'fair-a3.txt') -lt (Start-Of 'fair-a1.txt') + 9000) 'and the job that stepped aside still runs while its repo holds the other slot'
+
+# A job that does nothing gives its slot up and still ends with its own code; one past the longest run is stopped.
+$env:BOSUN_IDLE_S = '2'
+$idle = Start-Process $bosun -ArgumentList 'run','--ns',$ns,'--slots','1','--min-avail-mb','0','--',(Q $sleeper),(Q (Join-Path $work 'idle1.txt')),'9000','5' -PassThru -WindowStyle Hidden
+$null = $idle.Handle
+$null = Wait-Until { Test-Path -LiteralPath (Join-Path $work 'idle1.txt') }
+& $bosun run --ns $ns --slots 1 --min-avail-mb 0 --max-wait 30 -- $sleeper (Join-Path $work 'idle2.txt') 1 2>$null
+Check (-not $idle.HasExited) 'an idle job gives its slot up while it still runs'
+$idle | Wait-Process -Timeout 30
+Check ($idle.ExitCode -eq 5) "and it goes on to its own end (exit $($idle.ExitCode))"
+$env:BOSUN_IDLE_S = $null
+$env:BOSUN_MAX_RUN_S = '2'
+& $bosun run --ns $ns --slots 1 --min-avail-mb 0 -- $sleeper (Join-Path $work 'late-run.txt') 40000 2>$null
+Check ($LASTEXITCODE -eq 124) "a job past the longest run is stopped (exit $LASTEXITCODE)"
+$env:BOSUN_MAX_RUN_S = $null
+
 # The memory gate holds slot 1 shut, so jobs run one at a time.
 $f = Join-Path $work 'gate.txt'
 $jobs = 1..3 | ForEach-Object { Start-Process $bosun -ArgumentList 'run','--ns',$ns,'--slots','2','--min-avail-mb','99999999','--',(Q $sleeper),(Q $f),'500' -PassThru -WindowStyle Hidden }

@@ -224,8 +224,11 @@ constexpr int kSkipped = 75;  // bosun run's exit code for a skipped job (EX_TEM
 // Takes a slot, or returns index -1 after max_wait so that a job is delayed and never stalled for good; with --or-skip
 // it is marked skipped instead, and the caller starts nothing. `reason` hears
 // why it waits ("slot" while every slot it may take is held, "memory" while a free slot's floor is unmet) each time
-// that changes, so the waiter's record says why without being rewritten on every poll.
-Slot acquire_slot(const Options& o, const std::function<void(const char*)>& reason = {}) {
+// that changes, so the waiter's record says why without being rewritten on every poll. `leaves` says whether a free slot
+// belongs to another repo's job first (dm::leaves_slot); the mutexes alone still decide who holds a slot. `taken` runs
+// with the slot and the line both held, to write the holder's record: the next job in line then always sees it.
+Slot acquire_slot(const Options& o, const std::function<void(const char*)>& reason = {}, const std::function<bool()>& leaves = {},
+                  const std::function<void(int)>& taken_slot = {}) {
     HANDLE line = open_line(o.ns);
     if (!line) {
         std::cerr << "[bosun] cannot open the queue's line, error " << GetLastError() << "\n";
@@ -249,6 +252,7 @@ Slot acquire_slot(const Options& o, const std::function<void(const char*)>& reas
             if (j != taken) CloseHandle(handles[j]);
     };
     const char* why = "slot";
+    int steps_aside = 0;
     for (bool in_line = false;;) {
         auto waited_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
         bool over = o.max_wait_s && static_cast<uint64_t>(waited_ms) >= o.max_wait_s * 1000;
@@ -269,10 +273,19 @@ Slot acquire_slot(const Options& o, const std::function<void(const char*)>& reas
         }
         if (in_line) {
             why = "slot";
+            bool aside = false;
             for (int i = 0; i < o.slots; ++i) {
                 DWORD w = WaitForSingleObject(handles[i], 0);
                 if (w != WAIT_OBJECT_0 && w != WAIT_ABANDONED) continue;
                 if (dm::slot_admits(i, available_mb(), o.min_avail_mb, o.or_skip)) {
+                    if (steps_aside < dm::kMaxStepsAside && leaves && leaves()) {
+                        ReleaseMutex(handles[i]);
+                        ++steps_aside;
+                        aside = true;
+                        why = "slot";
+                        break;
+                    }
+                    if (taken_slot) taken_slot(i);
                     ReleaseMutex(line);
                     CloseHandle(line);
                     close_slots(i);
@@ -285,8 +298,8 @@ Slot acquire_slot(const Options& o, const std::function<void(const char*)>& reas
             told = why;
             // A slot is free but this job's own memory floor is unmet: it steps aside, so the next job in line, whose
             // floor may be lower, can take that slot, and rejoins the line at the back. Only a job waiting for a slot
-            // keeps its place at the front.
-            if (std::strcmp(why, "memory") == 0) {
+            // keeps its place at the front. A job that leaves the slot to a repo that runs nothing goes to the back too.
+            if (aside || std::strcmp(why, "memory") == 0) {
                 ReleaseMutex(line);
                 in_line = false;
             }
@@ -386,6 +399,7 @@ class Records {
         max_wait_s_ = o.max_wait_s;
         min_guest_mb_ = o.min_guest_mb;
     }
+    dm::JobOwner owner() const { return {base_.repo, base_.agent_session}; }
     // Written as the wait starts and rewritten (temporary file, then replace) each time its reason changes.
     // Every change goes under one lock: a cancelled wait's console handler runs done() on another thread while the
     // waiting thread may be rewriting the waiter's reason (round 1 of D01 T01 §3). Once done() has run, nothing is
@@ -685,8 +699,28 @@ bool is_batch(const std::wstring& path) {
     return ext == L".cmd" || ext == L".bat";
 }
 
+// Whether the job has started something in WSL, whose work Windows can't count as the job's.
+bool works_in_wsl(HANDLE job) {
+    std::vector<BYTE> buf(sizeof(JOBOBJECT_BASIC_PROCESS_ID_LIST) + 1024 * sizeof(ULONG_PTR));
+    auto* list = reinterpret_cast<JOBOBJECT_BASIC_PROCESS_ID_LIST*>(buf.data());
+    if (!QueryInformationJobObject(job, JobObjectBasicProcessIdList, list, static_cast<DWORD>(buf.size()), nullptr)) return true;  // can't tell
+    for (DWORD i = 0; i < list->NumberOfProcessIdsInList; ++i) {
+        HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(list->ProcessIdList[i]));
+        if (!p) continue;
+        wchar_t path[MAX_PATH * 4];
+        DWORD n = MAX_PATH * 4;
+        bool named = QueryFullProcessImageNameW(p, 0, path, &n);
+        CloseHandle(p);
+        if (!named) continue;
+        std::wstring name = fs::path(std::wstring(path, n)).filename().wstring();
+        if (_wcsicmp(name.c_str(), L"wsl.exe") == 0 || _wcsicmp(name.c_str(), L"wslhost.exe") == 0) return true;
+    }
+    return false;
+}
+
 // `on_start` runs once the command is running, so its holder record can say since when.
-int run_child(const Options& o, const std::function<void()>& on_start = {}) {
+// `on_idle` runs once when the job has done nothing for BOSUN_IDLE_S, so it can give its slot up (dm::StuckWatch).
+int run_child(const Options& o, const std::function<void()>& on_start = {}, const std::function<void()>& on_idle = {}) {
     std::wstring program = resolve_program(o.command[0]);
     if (program.empty()) {
         std::wcerr << L"[bosun] command not found: " << o.command[0] << L"\n";
@@ -736,29 +770,52 @@ int run_child(const Options& o, const std::function<void()>& on_start = {}) {
     // The job counts what every process in the tree writes, a child the command left behind included, so a runaway is
     // stopped wherever in the tree it is, before it fills the drive. Windows keeps no per-job count of disk writes
     // alone: this one includes bytes written to pipes, so the budget is generous enough for heavy pipelines too.
-    bool over = false;
+    bool over = false, late = false;
+    dm::StuckWatch stuck;
+    stuck.idle_s = dm::parse_count(narrow(env(L"BOSUN_IDLE_S")), 0, 604800).value_or(stuck.idle_s);
+    stuck.max_run_s = dm::parse_count(narrow(env(L"BOSUN_MAX_RUN_S")), 0, 604800).value_or(stuck.max_run_s);
+    ULONGLONG last = GetTickCount64();
+    unsigned steps = 0;
     while (WaitForSingleObject(pi.hProcess, 1000) == WAIT_TIMEOUT) {
         JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION io{};
-        if (QueryInformationJobObject(job, JobObjectBasicAndIoAccountingInformation, &io, sizeof(io), nullptr) &&
-            dm::over_write_budget(io.IoInfo.WriteTransferCount, o.max_write_gb)) {
-            over = true;
-            TerminateJobObject(job, 74);
+        bool read = QueryInformationJobObject(job, JobObjectBasicAndIoAccountingInformation, &io, sizeof(io), nullptr);
+        std::optional<uint64_t> cpu_us;
+        if (read) cpu_us = static_cast<uint64_t>(io.BasicInfo.TotalUserTime.QuadPart + io.BasicInfo.TotalKernelTime.QuadPart) / 10;
+        ULONGLONG now = GetTickCount64();
+        auto verdict = on_idle ? stuck.step(now - last, cpu_us) : dm::StuckWatch::Verdict::Fine;  // a nested run is its outer job's
+        last = now;
+        // Looked for now and then, not only at the deadline, so a job that starts one command after another there counts.
+        if (on_idle && ++steps % 15 == 0 && works_in_wsl(job)) stuck.not_idle();
+        if (verdict == dm::StuckWatch::Verdict::Idle) {
+            if (works_in_wsl(job)) stuck.not_idle();
+            else on_idle();
+        }
+        over = read && dm::over_write_budget(io.IoInfo.WriteTransferCount, o.max_write_gb);
+        late = verdict == dm::StuckWatch::Verdict::TooLong;
+        if (over || late) {
+            TerminateJobObject(job, over ? 74 : 124);
             WaitForSingleObject(pi.hProcess, INFINITE);
             break;
         }
     }
     DWORD code = 1;
     GetExitCodeProcess(pi.hProcess, &code);
+    late = late && code == 124;  // a command that ended by itself just before the stop keeps its own code
     if (over) {
         std::cerr << "[bosun] stopped the command and everything it started: together they wrote more than "
                   << o.max_write_gb << " GB to files and pipes (--max-write-gb). Something in it writes without a limit.\n";
         code = 74;
+    } else if (late) {
+        std::cerr << "[bosun] stopped the command and everything it started: it ran for " << stuck.max_run_s << " s, the most a job may (BOSUN_MAX_RUN_S)\n";
+        code = 124;
     }
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     CloseHandle(job);
     return static_cast<int>(code);
 }
+
+void give_up_slot(Records& records, Slot& slot);
 
 int cmd_run(const Options& o) {
     if (o.command.empty()) {
@@ -777,26 +834,41 @@ int cmd_run(const Options& o) {
     g_wait.took = took;
     SetConsoleCtrlHandler(cancel_wait, TRUE);
     records.waiting();
-    Slot slot = acquire_slot(o, [&](const char* why) { records.waiting(why); });
+    Slot slot = acquire_slot(o, [&](const char* why) { records.waiting(why); },
+                             [&, own = records.owner()] { return dm::leaves_slot(own, sweep_records(o).seen); },
+                             [&](int i) { records.holding(i); });
     int waiting = 0;
     if (!g_wait.phase.compare_exchange_strong(waiting, 1)) Sleep(INFINITE);  // cancelled meanwhile: its handler exits
     if (slot.skipped) {  // no job ran, so there is no line either
         records.done();
         return kSkipped;
     }
-    records.holding(slot.index);
+    if (slot.index < 0) records.holding(-1);  // a held slot's record is already written
     auto started = std::chrono::steady_clock::now();
     SetEnvironmentVariableW(L"BOSUN_SLOT", std::to_wstring(slot.index).c_str());
     // WSLENV carries the marker into WSL, so a nested run on the other side also passes through.
     std::wstring wslenv = env(L"WSLENV");
     SetEnvironmentVariableW(L"WSLENV", (wslenv.empty() ? L"BOSUN_SLOT:BOSUN_NS" : wslenv + L":BOSUN_SLOT:BOSUN_NS").c_str());
     if (slot.index >= 0) SetEnvironmentVariableW(L"BOSUN_NS", widen(held_ns.empty() ? own_ns : held_ns + ";" + own_ns).c_str());
-    int code = run_child(o, [&] { records.started(); });
+    int code = run_child(o, [&] { records.started(); }, [&] {
+        std::cerr << "[bosun] this job has done nothing for a long time, so it gave its place to the next one and goes on without it: is it stuck?\n";
+        give_up_slot(records, slot);
+    });
     auto ended = std::chrono::steady_clock::now();
     records.done();  // before the release, so the next holder's record is never the one removed
     if (slot.handle) ReleaseMutex(slot.handle);
     append_job_line(job_line(o, started_at, slot.index, seconds_since(took, started), seconds_since(started, ended), code));
     return code;
+}
+
+// A job that does nothing gives its slot up and goes on without one, so the jobs behind it move. The record goes before
+// the slot, so the next holder's record is never the one removed.
+void give_up_slot(Records& records, Slot& slot) {
+    if (!slot.handle) return;
+    records.done();
+    ReleaseMutex(slot.handle);
+    CloseHandle(slot.handle);
+    slot.handle = nullptr;
 }
 
 // Holds a slot for the WSL shim until stdin closes, which happens whenever the shim exits or dies.
@@ -814,13 +886,15 @@ int cmd_acquire(const Options& o) {
     }
     Records records(job);
     records.waiting();
-    Slot slot = acquire_slot(o, [&](const char* why) { records.waiting(why); });
+    Slot slot = acquire_slot(o, [&](const char* why) { records.waiting(why); },
+                             [&, own = records.owner()] { return dm::leaves_slot(own, sweep_records(o).seen); },
+                             [&](int i) { records.holding(i); });
     if (slot.skipped) {
         records.done();
         std::cout << "skipped" << std::endl;
         return 0;
     }
-    records.holding(slot.index);
+    if (slot.index < 0) records.holding(-1);  // a held slot's record is already written
     std::cout << "acquired " << slot.index << std::endl;
     // The shim says "start" as its command starts (after any wait for guest memory) and "exit <code>" once it ends; the
     // pipe closing with no code means the shim went away.
@@ -838,6 +912,7 @@ int cmd_acquire(const Options& o) {
             std::string line = pending.substr(0, end);
             if (!line.empty() && line.back() == '\r') line.pop_back();
             if (line == "skip") told_skip = true;
+            if (line == "idle") give_up_slot(records, slot);
             if (line == "start" && !told_start) {
                 started = std::chrono::steady_clock::now();
                 told_start = true;

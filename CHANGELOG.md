@@ -17,6 +17,7 @@ Notable changes to Bosun are recorded here. The format follows [Keep a Changelog
 - The Claude Code mod (`mods/bosun`): a status line with this window's place in line, a `/bosun` pane with the queue and free memory, and a notice when a full build starts without `bosun run`.
 - `bosun status --json` gives CPU use: `cpu.busy_pct` is the PC's busy time over a quarter second (the WSL VM's work included), and `guest.cpu.busy_pct` is WSL's over its own processors, measured by the WSL shim or, from Windows, over the WSL logger's last interval. A figure not read is null with `why`, never 0; from Windows the `why` is the WSL logger's own. The fields are added to schema 1, so older readers are unchanged, and the WSL shim asks a `bosun.exe` older than the figure again without it. A WSL snapshot with more memory available than in total is not read.
 - The mod's `/bosun` pane opens on a Load block: a bar each for Windows CPU, Windows memory, WSL CPU and WSL memory, with the percent used and the memory free, green, amber or red at fixed limits (CPU 70% and 90%, memory at bosun's own floors), and a short history of each CPU bar while the pane is open (mod 0.2.0).
+- `bosun run` lets go of a hung job: idle for 30 minutes it gives its place up and goes on without it (`BOSUN_IDLE_S`), and after 12 hours it is stopped with exit 124 (`BOSUN_MAX_RUN_S`).
 - The mod's status line shows the queue in every window, not only while a job of that window waits or runs: the busy slots with their repositories, and how many jobs wait. Such a window reads the queue every 30 seconds.
 
 ### Fixed
@@ -26,6 +27,7 @@ Notable changes to Bosun are recorded here. The format follows [Keep a Changelog
 
 ### Changed
 
+- A freed slot goes first to a job of a repo that runs none: a job whose repo already holds a slot steps aside for it, and takes the slot after ten seconds or more if nobody comes for it. Jobs of one Claude session count as one repo's, scratch copies included.
 - The native tools build with Ninja through `pwsh scripts/build.ps1`, with warnings as errors everywhere and `compile_commands.json` for clangd. `app.cpp` is compiled once for both tools.
 - `pwsh scripts/build.ps1` replays the Visual Studio compiler environment from `build/dev-env.json` instead of loading it on every build: a build with nothing to do went from 3.9 s to 1.1 s. It also configures fresh once when the existing CMake cache cannot be configured from.
 - `pwsh scripts/measure-build.ps1` measures the build's wall time and peak memory per step and keeps the results in `docs/build-performance.md`. `sccache` and `lld-link` were measured and not kept.

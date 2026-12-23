@@ -57,6 +57,36 @@ constexpr uint64_t kMaxQuantity = uint64_t{1} << 40;
 // The largest budget whose byte count fits 64 bits; a flag above it is refused (D01 T01 §3, round 1).
 constexpr uint64_t kMaxWriteGb = UINT64_MAX >> 30;
 
+// A job that hangs would keep its slot from everyone behind it. After idle_s in which it and all it started used less
+// than 1% of one processor it gives its slot up and goes on without one (never stopped for that: its work may be on the
+// other side of WSL, where this side can't count it; a job known to have started something there is never idle, and its
+// caller says so with not_idle()). After max_run_s it is stopped. 0 turns either off. The longest of 5,332 jobs up to
+// 2026-12-23 ran four hours. Time the PC slept doesn't count: steps come once a second, and one counts for at most five.
+// A processor time that can't be read counts as work.
+struct StuckWatch {
+    enum class Verdict { Fine, Idle, TooLong };
+    uint64_t idle_s = 1800, max_run_s = 43200;
+    uint64_t lived_ms = 0, mark_ms = 0, mark_cpu_us = 0;
+    bool gave_up_slot = false;
+    static constexpr uint64_t kMaxStepMs = 5000;
+    void not_idle() {  // the Idle just returned was wrong: the count starts again
+        gave_up_slot = false;
+        mark_ms = lived_ms;
+    }
+    Verdict step(uint64_t ms, std::optional<uint64_t> cpu_us) {
+        lived_ms += std::min<uint64_t>(ms, kMaxStepMs);
+        if (max_run_s && lived_ms >= max_run_s * 1000) return Verdict::TooLong;
+        if (!cpu_us || *cpu_us >= mark_cpu_us + idle_s * 10000) {
+            mark_cpu_us = cpu_us.value_or(mark_cpu_us);
+            mark_ms = lived_ms;
+        } else if (idle_s && !gave_up_slot && lived_ms - mark_ms >= idle_s * 1000) {
+            gave_up_slot = true;
+            return Verdict::Idle;
+        }
+        return Verdict::Fine;
+    }
+};
+
 inline bool over_write_budget(uint64_t written_bytes, uint64_t budget_gb) {
     if (budget_gb == 0 || budget_gb > kMaxWriteGb) return false;  // off, or past anything 64 bits can count
     return written_bytes > (budget_gb << 30);
@@ -1001,6 +1031,55 @@ struct SeenRecord {
     SlotRecord record;
     RecordState state = RecordState::Unknown;
 };
+
+// One name for a checkout however a side spells it: D:\X on Windows and /mnt/d/X in WSL are the same folder, and so are
+// /home/x and \\wsl.localhost\<distro>\home\x. Windows folders are compared without case.
+inline std::string repo_key(std::string p) {
+    std::replace(p.begin(), p.end(), '\\', '/');
+    auto lower = [](std::string s) {
+        for (auto& ch : s) ch = static_cast<char>(ch >= 'A' && ch <= 'Z' ? ch + 32 : ch);
+        return s;
+    };
+    for (const char* host : {"//wsl.localhost/", "//wsl$/"}) {
+        const std::string h = host;
+        if (lower(p.substr(0, h.size())) != h) continue;
+        size_t root = p.find('/', h.size());
+        p = root == std::string::npos ? "/" : p.substr(root);
+    }
+    if (p.size() >= 6 && p.rfind("/mnt/", 0) == 0 && std::isalpha(static_cast<unsigned char>(p[5])) && (p.size() == 6 || p[6] == '/'))
+        p = std::string(1, p[5]) + ":" + p.substr(6);
+    while (p.size() > 1 && p.back() == '/') p.pop_back();
+    return p.size() >= 2 && p[1] == ':' ? lower(p) : p;
+}
+
+// Whether two jobs belong together: the same repo, or the same Claude session, which works on one repo and also starts jobs
+// in scratch copies of it (on 2026-12-23 one session held both slots that way, as two repos).
+struct JobOwner {
+    std::optional<std::string> repo, session;
+};
+inline bool same_owner(const JobOwner& a, const JobOwner& b) {
+    return (a.session && a.session == b.session) || (a.repo && b.repo && repo_key(*a.repo) == repo_key(*b.repo));
+}
+
+// Whether the job of `own` at the front of the line leaves a free slot to another owner's job: only while its own owner
+// already runs a job in a slot, and a job of an owner that runs none waits for one. So one busy repo can fill the slots
+// nobody else wants, and never keeps a second one from a repo that has none. A job waiting on its own memory floor
+// could not take the slot, so nobody steps aside for it, and a job whose owner isn't known never steps aside.
+inline bool leaves_slot(const JobOwner& own, const std::vector<SeenRecord>& seen) {
+    auto runs = [&](const JobOwner& who) {
+        return std::any_of(seen.begin(), seen.end(), [&](const SeenRecord& s) {
+            return s.state != RecordState::Stale && s.record.kind == "holder" && same_owner(who, {s.record.repo, s.record.agent_session});
+        });
+    };
+    return runs(own) && std::any_of(seen.begin(), seen.end(), [&](const SeenRecord& s) {
+        return s.state == RecordState::Live && s.record.kind == "waiter" && s.record.waiting_for.value_or("slot") == "slot" &&
+               !runs({s.record.repo, s.record.agent_session});
+    });
+}
+
+// How often a job may step aside for others before it takes the free slot after all (each time is at least half a
+// second), so a waiter that never comes for its turn, or a record that says the wrong thing, can't leave a slot empty.
+constexpr int kMaxStepsAside = 20;
 
 struct GuestFigures {
     uint64_t available_mb = 0, total_mb = 0, min_guest_mb = 0;

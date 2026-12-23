@@ -258,6 +258,69 @@ static void records() {
     CHECK(!dm::reader_removes(w, dm::RecordState::Live, {w, otherHolder}));
     CHECK(!dm::reader_removes(h, dm::RecordState::Live, {h, sameHolder}));
 
+    // A job gives its slot up once after idle_s without work, and is stopped at max_run_s; the PC's sleep doesn't count.
+    using V = dm::StuckWatch::Verdict;
+    auto run = [](dm::StuckWatch& s, int steps, uint64_t cpu_us) {  // steps of 5 s; the last verdict that isn't Fine
+        V v = V::Fine;
+        for (int i = 0; i < steps; ++i)
+            if (V one = s.step(5000, cpu_us); one != V::Fine) v = one;
+        return v;
+    };
+    dm::StuckWatch sw;
+    sw.idle_s = 100;
+    sw.max_run_s = 1000;
+    CHECK(run(sw, 19, 999999) == V::Fine && run(sw, 1, 999999) == V::Idle && run(sw, 20, 999999) == V::Fine);  // under 1%, said once
+    dm::StuckWatch one_pct;
+    one_pct.idle_s = 100;
+    CHECK(run(one_pct, 20, 1000000) == V::Fine);  // 1 s of work in 100 s is work
+    dm::StuckWatch slept;
+    slept.idle_s = 100;
+    slept.max_run_s = 1000;
+    CHECK(run(slept, 18, 0) == V::Fine && slept.step(3600000, 0) == V::Fine && slept.lived_ms == 95000);  // the PC slept an hour
+    dm::StuckWatch across;
+    across.idle_s = 100;
+    CHECK(run(across, 20, 0) == V::Idle);
+    across.not_idle();
+    CHECK(run(across, 19, 0) == V::Fine && run(across, 1, 0) == V::Idle);
+    dm::StuckWatch works;
+    works.idle_s = 100;
+    works.max_run_s = 300;
+    V last = V::Fine;
+    for (int i = 1; i <= 59; ++i) last = i % 7 ? works.step(5000, i * 100000ULL) : works.step(5000, std::nullopt);
+    CHECK(last == V::Fine && works.step(5000, 6000000) == V::TooLong);
+    dm::StuckWatch off;
+    off.idle_s = off.max_run_s = 0;
+    CHECK(run(off, 20000, 0) == V::Fine);
+
+    CHECK(dm::repo_key("X:\\Work\\App") == dm::repo_key("/mnt/x/work/App/"));
+    CHECK(dm::repo_key("\\\\wsl.localhost\\Ubuntu\\home\\x\\Os") == "/home/x/Os");
+    CHECK(dm::repo_key("/home/x/Os") != dm::repo_key("/home/x/os") && dm::repo_key("/mnt/data/x") == "/mnt/data/x");
+
+    // A freed slot goes to a repo that runs nothing before a second job of a repo that runs one.
+    auto job = [&](const char* kind, std::optional<std::string> repo, dm::RecordState state = dm::RecordState::Live, const char* why = "slot") {
+        dm::SlotRecord r = std::string(kind) == "holder" ? h : w;
+        r.repo = repo;
+        if (r.kind == "waiter") r.waiting_for = why;
+        return dm::SeenRecord{r, state};
+    };
+    CHECK(dm::leaves_slot({"a", std::nullopt}, {job("holder", "a"), job("waiter", "a"), job("waiter", "b")}));
+    CHECK(dm::leaves_slot({"a", std::nullopt}, {job("holder", "a"), job("waiter", std::nullopt)}));
+    CHECK(!dm::leaves_slot({"a", std::nullopt}, {job("holder", "a"), job("waiter", "a")}));                       // nobody else waits
+    CHECK(!dm::leaves_slot({"a", std::nullopt}, {job("holder", "b"), job("waiter", "a"), job("waiter", "c")}));   // it runs nothing itself
+    CHECK(!dm::leaves_slot({"a", std::nullopt}, {job("holder", "a"), job("holder", "b"), job("waiter", "b")}));   // both run: neither yields
+    CHECK(!dm::leaves_slot({"a", std::nullopt}, {job("holder", "a"), job("waiter", "b", dm::RecordState::Live, "memory")}));
+    CHECK(!dm::leaves_slot({"a", std::nullopt}, {job("holder", "a"), job("waiter", "b", dm::RecordState::Stale)}));
+    CHECK(!dm::leaves_slot({"a", std::nullopt}, {job("holder", "a", dm::RecordState::Stale), job("waiter", "b")}));
+    CHECK(!dm::leaves_slot({std::nullopt, std::nullopt}, {job("holder", "a"), job("waiter", "b")}));
+    CHECK(!dm::leaves_slot({"/mnt/d/x", std::nullopt}, {job("holder", "D:\\X"), job("waiter", "d:\\x")}));  // one checkout, two spellings
+    auto by = [](dm::SeenRecord s, const char* session) {
+        s.record.agent_session = session;
+        return s;
+    };
+    // A session's scratch copy is its own repo's job, for the one that leaves the slot and for the one it is left to.
+    CHECK(dm::leaves_slot({"copy", "s1"}, {by(job("holder", "a"), "s1"), by(job("waiter", "b"), "s2")}));
+    CHECK(!dm::leaves_slot({"a", "s1"}, {by(job("holder", "a"), "s1"), by(job("waiter", "copy"), "s1")}));
+
     // The §3 fields round-trip: a holder's acquisition, command start and guest floor; a waiter's reason and limits.
     dm::SlotRecord t = h;
     t.acquired_at = "2026-11-13T04:00:05Z";

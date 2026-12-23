@@ -56,13 +56,13 @@ got="$("$SHIM" run --ns "$NS" --min-avail-mb 0 -- bash -c 'printf "%s" "$BOSUN_E
 [ "$got" = "$BOSUN_EXE" ]; check $? "a child inherits the explicit BOSUN_EXE"
 
 # One deadline covers both waits, so a job that timed out on the slot does not wait again for guest memory.
-"$SHIM" run --ns "$NS" --slots 1 --min-avail-mb 0 -- sleep 4 &
+"$SHIM" run --ns "$NS" --slots 1 --min-avail-mb 0 -- sleep 10 &
 first=$!
 sleep 1
-SECONDS=0
-"$SHIM" run --ns "$NS" --slots 1 --min-avail-mb 0 --min-guest-mb 99999999 --max-wait 1 -- true 2>/dev/null
+SECONDS=0  # a second wait would end at 8 s or later; the 3 s of room are for a busy machine
+"$SHIM" run --ns "$NS" --slots 1 --min-avail-mb 0 --min-guest-mb 99999999 --max-wait 4 -- true 2>/dev/null
 elapsed=$SECONDS
-[ "$elapsed" -le 2 ]; check $? "a timed-out job does not wait a second time (took $elapsed s)"
+[ "$elapsed" -le 7 ]; check $? "a timed-out job does not wait a second time (took $elapsed s)"
 wait "$first"
 
 # --or-skip starts nothing without its place or its memory, and a job in one namespace takes its place in another.
@@ -189,7 +189,11 @@ BOSUN_EXE=/bin/false "$SHIM" run --ns "$NS" -- bash -c 'exit 5' 2>/dev/null
 # mute acquire writes its own pid, so a second copy of this suite is neither counted nor stopped.
 printf '%s\n' '#!/bin/bash' '[ "${1:-}" = acquire ] && echo $$ >"$MUTE_PID" && exec sleep 3171' 'exit 1' >"$WORK/mute.sh"
 chmod +x "$WORK/mute.sh"
-gone() { local p; p="$(cat "$1" 2>/dev/null)" && [ -n "$p" ] && sleep 1 && ! kill -0 "$p" 2>/dev/null; }
+gone() {  # within 10 s, for a busy machine; one left running would sleep for 3171 s
+  local p; p="$(cat "$1" 2>/dev/null)" && [ -n "$p" ] || return 1
+  for _ in $(seq 1 50); do kill -0 "$p" 2>/dev/null || return 0; sleep 0.2; done
+  return 1
+}
 stop() { local p; p="$(cat "$1" 2>/dev/null)" && [ -n "$p" ] && kill "$p" 2>/dev/null; }
 t0=$(date +%s)
 MUTE_PID="$WORK/mute1.pid" BOSUN_EXE="$WORK/mute.sh" BOSUN_REPLY_GRACE_S=1 timeout 30 "$SHIM" run --ns "$NS" --max-wait 1 --min-guest-mb 0 -- bash -c 'exit 6' 2>/dev/null
@@ -208,6 +212,36 @@ wait "$shim"; code=$?
 [ "$code" = 143 ] && [ ! -e "$WORK/ran" ]; check $? "a shim cancelled while it waits starts nothing (exit $code)"
 gone "$WORK/mute3.pid"; check $? "a shim cancelled while it waits stops the mute acquire"
 for f in "$WORK"/mute*.pid; do stop "$f"; done
+
+# A job that does nothing gives its slot up and still ends as itself; a busy one keeps it; one past the longest run stops.
+BOSUN_IDLE_S=2 "$SHIM" run --ns "$NS" --slots 1 --min-avail-mb 0 -- bash -c 'sleep 9; exit 5' 2>"$WORK/idle.err" &
+first=$!
+sleep 1
+got="$("$SHIM" run --ns "$NS" --slots 1 --min-avail-mb 0 --max-wait 30 -- bash -c 'printf "%s" "$BOSUN_SLOT"' 2>/dev/null)"
+[ "$got" = 0 ] && kill -0 "$first" 2>/dev/null; check $? "an idle job gives its slot up while it still runs (the next one got slot $got)"
+wait "$first"; code=$?
+[ "$code" = 5 ] && grep -q 'is it stuck' "$WORK/idle.err"; check $? "and it goes on to its own end, saying so (exit $code)"
+# The busy one runs under the same short limit, so only its work keeps the slot from the job behind it.
+BOSUN_IDLE_S=2 "$SHIM" run --ns "$NS" --slots 1 --min-avail-mb 0 -- bash -c 'e=$((SECONDS + 9)); while [ $SECONDS -lt $e ]; do :; done; exit 6' 2>"$WORK/busy.err" &
+first=$!
+sleep 1
+got="$("$SHIM" run --ns "$NS" --slots 1 --min-avail-mb 0 --max-wait 4 -- bash -c 'printf "%s" "$BOSUN_SLOT"' 2>/dev/null)"
+wait "$first"; code=$?
+[ "$code" = 6 ] && [ "$got" = -1 ] && ! grep -q 'is it stuck' "$WORK/busy.err"; check $? "a busy job keeps its slot (exit $code, the next one got slot $got)"
+# Work in a Windows program isn't counted on this side, so a job that waits for one is never called idle.
+BOSUN_IDLE_S=2 "$SHIM" run --ns "$NS" --slots 1 --min-avail-mb 0 -- cmd.exe /c 'ping -n 8 127.0.0.1 >nul' 2>"$WORK/across.err" </dev/null
+[ $? = 0 ] && ! grep -q 'is it stuck' "$WORK/across.err"; check $? "a job waiting for a Windows program keeps its slot"
+# A shim killed outright leaves nothing that keeps the slot.
+"$SHIM" run --ns "$NS" --slots 1 --min-avail-mb 0 -- sleep 60 2>/dev/null &
+first=$!
+sleep 4
+kill -9 "$first"; wait "$first" 2>/dev/null
+got="$("$SHIM" run --ns "$NS" --slots 1 --min-avail-mb 0 --max-wait 15 -- bash -c 'printf "%s" "$BOSUN_SLOT"' 2>/dev/null)"
+[ "$got" = 0 ]; check $? "a killed shim frees its slot (the next one got slot $got)"
+t0=$(date +%s)
+BOSUN_MAX_RUN_S=2 "$SHIM" run --ns "$NS" --slots 1 --min-avail-mb 0 -- sleep 40 2>"$WORK/late.err"
+code=$?; took=$(( $(date +%s) - t0 ))
+[ "$code" = 124 ] && [ "$took" -lt 20 ] && grep -q BOSUN_MAX_RUN_S "$WORK/late.err"; check $? "a job past the longest run is stopped (exit $code in ${took}s)"
 
 rm -rf "$WORK"
 [ "$fail" = 0 ] && echo "all passed" || { echo "$fail failed"; exit 1; }
