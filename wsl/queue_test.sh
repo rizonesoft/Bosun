@@ -1,6 +1,6 @@
 #!/bin/bash
-# WSL integration test for the shim. Uses a private slot namespace.
-# usage: queue_test.sh <path to bosun.exe>
+# Integration test for the shim. Uses a private slot namespace.
+# usage: queue_test.sh <path to bosun.exe, or to wsl/slots.py on a machine without Windows>
 set -u
 export BOSUN_EXE="$1"
 SHIM="$(cd "$(dirname "$0")" && pwd)/bosun"
@@ -114,9 +114,13 @@ r=$?
 [ "$r" = 0 ] && [ -f "$WORK/nested" ]; check $? "nested run does not deadlock (exit $r)"
 
 # The nesting marker crosses to Windows too.
-timeout 15 "$SHIM" run --ns "$NS" --slots 1 --min-avail-mb 0 --max-wait 0 -- "$BOSUN_EXE" run --ns "$NS" --slots 1 --min-avail-mb 0 --max-wait 0 -- cmd.exe /d /c exit 7 </dev/null
-r=$?
-[ "$r" = 7 ]; check $? "a nested run on Windows does not deadlock (exit $r)"
+if command -v cmd.exe >/dev/null; then
+  timeout 15 "$SHIM" run --ns "$NS" --slots 1 --min-avail-mb 0 --max-wait 0 -- "$BOSUN_EXE" run --ns "$NS" --slots 1 --min-avail-mb 0 --max-wait 0 -- cmd.exe /d /c exit 7 </dev/null
+  r=$?
+  [ "$r" = 7 ]; check $? "a nested run on Windows does not deadlock (exit $r)"
+else
+  echo "skip a case that needs a Windows program: there is no Windows here"
+fi
 
 # A $ in the command reaches it unexpanded: the scope the job runs in must not rewrite it.
 got="$("$SHIM" run --ns "$NS" --slots 1 --min-avail-mb 0 -- printf '%s' 'a$HOME$$b')"
@@ -229,8 +233,12 @@ got="$("$SHIM" run --ns "$NS" --slots 1 --min-avail-mb 0 --max-wait 4 -- bash -c
 wait "$first"; code=$?
 [ "$code" = 6 ] && [ "$got" = -1 ] && ! grep -q 'is it stuck' "$WORK/busy.err"; check $? "a busy job keeps its slot (exit $code, the next one got slot $got)"
 # Work in a Windows program isn't counted on this side, so a job that waits for one is never called idle.
-BOSUN_IDLE_S=2 "$SHIM" run --ns "$NS" --slots 1 --min-avail-mb 0 -- cmd.exe /c 'ping -n 8 127.0.0.1 >nul' 2>"$WORK/across.err" </dev/null
-[ $? = 0 ] && ! grep -q 'is it stuck' "$WORK/across.err"; check $? "a job waiting for a Windows program keeps its slot"
+if command -v cmd.exe >/dev/null; then
+  BOSUN_IDLE_S=2 "$SHIM" run --ns "$NS" --slots 1 --min-avail-mb 0 -- cmd.exe /c 'ping -n 8 127.0.0.1 >nul' 2>"$WORK/across.err" </dev/null
+  [ $? = 0 ] && ! grep -q 'is it stuck' "$WORK/across.err"; check $? "a job waiting for a Windows program keeps its slot"
+else
+  echo "skip a case that needs a Windows program: there is no Windows here"
+fi
 # A shim killed outright leaves nothing that keeps the slot.
 "$SHIM" run --ns "$NS" --slots 1 --min-avail-mb 0 -- sleep 60 2>/dev/null &
 first=$!

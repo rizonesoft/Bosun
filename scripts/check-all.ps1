@@ -44,6 +44,7 @@ $repo = Split-Path $PSScriptRoot
 # What a default run does not cover, why, and how to run it.
 $LeftOut = @(
   @{ What = 'tests/test_bosun_log.py'; Why = 'the logger it tests runs on Linux'; Run = 'pwsh scripts/check-all.ps1 -Wsl' }
+  @{ What = 'tests/test_slots.py'; Why = 'the slot service it tests is for Linux machines without Windows'; Run = 'pwsh scripts/check-all.ps1 -Wsl' }
   @{ What = 'tests/queue_test.ps1 (its WSL half)'; Why = 'it queues jobs inside WSL'; Run = 'pwsh scripts/check-all.ps1 -Wsl' }
   @{ What = 'wsl/*.sh (shell syntax)'; Why = 'bash is in WSL'; Run = 'pwsh scripts/check-all.ps1 -Wsl' }
   @{ What = 'tests/stage_wsl_test.ps1'; Why = 'it asks WSL to read the folder it staged'; Run = 'pwsh scripts/check-all.ps1 -Wsl' }
@@ -88,6 +89,7 @@ if ($StepFile) {
   $steps += New-Step 'python-tests' 'python' @('scripts/run-tests.py') -Queue
   if ($Wsl) {
     $steps += New-Step 'wsl:logger-tests' 'wsl' @('--cd', $repo, 'python3', '-B', 'tests/test_bosun_log.py')
+    $steps += New-Step 'wsl:slots-tests' 'wsl' @('--cd', $repo, 'python3', '-B', 'tests/test_slots.py')
     # Every shell script the WSL side has, found here so a new one is checked without this list being edited:
     # wsl/bosun (which has no extension) and each wsl/*.sh.
     $shell = @('wsl/bosun') + @(Get-ChildItem -LiteralPath (Join-Path $repo 'wsl') -Filter '*.sh' -ErrorAction Ignore | Sort-Object Name | ForEach-Object { "wsl/$($_.Name)" })

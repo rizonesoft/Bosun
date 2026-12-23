@@ -19,6 +19,7 @@ Notable changes to Bosun are recorded here. The format follows [Keep a Changelog
 - The mod's `/bosun` pane opens on a Load block: a bar each for Windows CPU, Windows memory, WSL CPU and WSL memory, with the percent used and the memory free, green, amber or red at fixed limits (CPU 70% and 90%, memory at bosun's own floors), and a short history of each CPU bar while the pane is open (mod 0.2.0).
 - `bosun run` lets go of a hung job: idle for 30 minutes it gives its place up and goes on without it (`BOSUN_IDLE_S`), and after 12 hours it is stopped with exit 124 (`BOSUN_MAX_RUN_S`).
 - The mod's status line shows the queue in every window, not only while a job of that window waits or runs: the busy slots with their repositories, and how many jobs wait. Such a window reads the queue every 30 seconds.
+- `bosun run`, `status` and `config` on a Linux machine with no Windows side, such as a server: `wsl/slots.py` answers what the shim asks of `bosun.exe`, and `wsl/install-server.sh` installs both.
 
 ### Fixed
 

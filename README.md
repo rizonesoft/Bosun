@@ -124,6 +124,14 @@ The installer takes the tools from `bin/` and copies them to `%LOCALAPPDATA%\Bos
 
 Installing again while other repos have jobs running is safe. Each running exe is renamed aside and the new one takes its name, so a job already running finishes on the old image and the next `bosun run` starts the new one. The logger restarts with a gap of about a second. The slots keep their names, so old and new jobs share the same queue.
 
+### On a Linux server
+
+A Linux machine without Windows has no `bosun.exe`, so `wsl/slots.py` holds the slots there, and `bosun run`, `bosun status` and `bosun config` work as they do in WSL. There is no logger, `report` or panel. From a checkout on that machine, as the user whose jobs should queue (it needs Python 3 and a systemd user session; the number is how many jobs may run at once, 2 when left out):
+
+```
+bash wsl/install-server.sh 3
+```
+
 ## How do I test it?
 
 ```
