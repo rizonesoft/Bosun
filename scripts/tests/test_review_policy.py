@@ -229,7 +229,8 @@ class CurrentPolicy(unittest.TestCase):
             path = t.root / t.PLAN
             path.write_text('')
             policy_sha = t.head()
-            e = dict(entry('plan'), writer='claude', writer_model='claude-opus-5-5', reviewer='astra', cli='codex', model='gpt-6.2-astra')
+            e = dict(entry('plan'), writer='claude', writer_model='claude-opus-5-5', reviewer='astra', cli='codex',
+                     model=d.load_pin()['reviewers']['astra']['model'])  # whichever model is pinned today
             e.update(policy=policy_sha, attempt_reviewer='astra', attempt_model=e['model'], attempt_cli='codex',
                      failover=[], effort='medium', lenses=['plan'])
             d.record_completion(path, e, '2026-11-06T00:00:00Z', policy_sha, 'plan')
@@ -247,7 +248,7 @@ class CurrentPolicy(unittest.TestCase):
             fixtures.tg.graph(t.root)
             # A receipt cannot hide a failed terminal execution or a different model.
             text = path.read_text(encoding='utf-8')
-            path.write_text(text.replace('Attempt model: gpt-6.2-astra',
+            path.write_text(text.replace('Attempt model: ' + e['model'],
                                          'Attempt model: gemini-4-carbon-low'), encoding='utf-8')
             with self.assertRaises(fixtures.tg.Refused):
                 fixtures.tg.graph(t.root)
@@ -559,7 +560,7 @@ class WriterReviewerRoles(unittest.TestCase):
                 with patch.object(d, 'find_cli', return_value='codex.exe'), patch.object(d, 'run', side_effect=run):
                     result = d.review(pin, writer, ROOT / 'docs/plan-review-prompt.md', 1, step)
                 self.assertEqual(result['execution'], 'returned')
-                self.assertEqual(result['model'], 'gpt-6.2-astra')
+                self.assertEqual(result['model'], pin['reviewers']['astra']['model'])
                 self.assertEqual(result['effort'], 'low' if prior else 'medium')
                 self.assertEqual(result['lenses'], step['lenses'])
         self.assertEqual(d.schedule_cap(pin['schedule']), 33)
