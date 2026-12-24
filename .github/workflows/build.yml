@@ -133,12 +133,6 @@ jobs:
         run: pwsh tests\hold_awake_test.ps1
       - name: Check-all gate test
         run: pwsh tests\check_all_test.ps1
-      - name: No MSBuild node outlives a .NET build
-        run: pwsh tests\dotnet_nodes_test.ps1
-      - name: .NET nodes progress and contributing command test
-        run: pwsh tests\dotnet_nodes_progress_test.ps1
-      - name: Page renders are written whole or not at all
-        run: pwsh tests\render_pages_test.ps1
 
   # The leak guard's test apart from the other script tests: it alone takes about 9 minutes, and beside them the scripts
   # job passed its 20 (2026-11-21). It needs no build, only git, pwsh and gitleaks.
@@ -188,6 +182,14 @@ jobs:
         run: dotnet build tests/Bosun.Panel.E2E -nologo -maxCpuCount:2
       - name: Real-input smoke runner test
         run: pwsh tests\smoke_input_test.ps1
+      # These three need the .NET build, as this job does; beside the other scripts they passed the 20 minutes again on
+      # 2026-12-24, with every step before the last one green.
+      - name: No MSBuild node outlives a .NET build
+        run: pwsh tests\dotnet_nodes_test.ps1
+      - name: .NET nodes progress and contributing command test
+        run: pwsh tests\dotnet_nodes_progress_test.ps1
+      - name: Page renders are written whole or not at all
+        run: pwsh tests\render_pages_test.ps1
 
   linux:
     name: Test the WSL side on Linux

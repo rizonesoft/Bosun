@@ -248,7 +248,7 @@ class CurrentPolicy(unittest.TestCase):
             fixtures.tg.graph(t.root)
             # A receipt cannot hide a failed terminal execution or a different model.
             text = path.read_text(encoding='utf-8')
-            path.write_text(text.replace('Attempt model: ' + e['model'],
+            path.write_text(text.replace(f"Attempt model: {e['model']}",
                                          'Attempt model: gemini-4-carbon-low'), encoding='utf-8')
             with self.assertRaises(fixtures.tg.Refused):
                 fixtures.tg.graph(t.root)
