@@ -7,6 +7,7 @@ Notable changes to Bosun are recorded here. The format follows [Keep a Changelog
 ### Added
 
 - `bosun run`: a build queue shared by Windows and WSL, with memory-gated slots.
+- `lanes` in `config.json`: a repo can have a lane to itself, so its jobs never wait behind another repo's.
 - `bosun run --or-skip`: exit 75 instead of starting without a place or the memory floor. A job inside one `--ns` queue now takes its place in another.
 - `bosun status`, and `bosun report` over the logged memory data.
 - The login logger on Windows, and the `bosun-log` user service in WSL.

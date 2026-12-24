@@ -78,6 +78,9 @@ struct Options {
     std::map<std::string, uint64_t> limit_flags;  // the limits given as flags, by config key
     uint64_t max_write_gb = env_num(L"BOSUN_MAX_WRITE_GB", 100, dm::kMaxWriteGb);
     std::wstring ns = L"Bosun";
+    std::wstring lane;  // the queue of a repo with a lane of its own (dm::lane_of). `ns` stays what a nested job is told, so it passes through
+    std::vector<std::wstring> lanes;  // the queue of every lane config.json names, for a listing of all jobs
+    const std::wstring& queue() const { return lane.empty() ? ns : lane; }
     int days = 7;
     int report_low_mb = 2048;  // bosun report --low-mb: the floor its pressure counts are against (D03 T01 §6)
     std::string bad;           // why an option was refused, when one says more than "bad options"
@@ -229,14 +232,14 @@ constexpr int kSkipped = 75;  // bosun run's exit code for a skipped job (EX_TEM
 // with the slot and the line both held, to write the holder's record: the next job in line then always sees it.
 Slot acquire_slot(const Options& o, const std::function<void(const char*)>& reason = {}, const std::function<bool()>& leaves = {},
                   const std::function<void(int)>& taken_slot = {}) {
-    HANDLE line = open_line(o.ns);
+    HANDLE line = open_line(o.queue());
     if (!line) {
         std::cerr << "[bosun] cannot open the queue's line, error " << GetLastError() << "\n";
         ExitProcess(70);
     }
     std::vector<HANDLE> handles;
     for (int i = 0; i < o.slots; ++i) {
-        HANDLE h = open_slot(o.ns, i);
+        HANDLE h = open_slot(o.queue(), i);
         if (!h) {
             std::cerr << "[bosun] cannot open slot " << i << ", error " << GetLastError() << "\n";
             ExitProcess(70);
@@ -360,7 +363,7 @@ std::string utc_now() {
 
 // %LOCALAPPDATA%\Bosun\run\<session>\<ns>\: per Windows session, as the Local\ mutexes are, and per namespace.
 fs::path records_dir(const Options& o) {
-    return fs::path(env(L"LOCALAPPDATA")) / L"Bosun" / L"run" / std::to_wstring(own_session()) / widen(dm::ns_dir(narrow(o.ns)));
+    return fs::path(env(L"LOCALAPPDATA")) / L"Bosun" / L"run" / std::to_wstring(own_session()) / widen(dm::ns_dir(narrow(o.queue())));
 }
 
 dm::GitProbe windows_git_probe(const std::string& d);
@@ -394,7 +397,7 @@ class Records {
         base_.repo = job_repo(o);
         base_.side = o.side.empty() ? "windows" : narrow(o.side);
         base_.session = own_session();
-        base_.ns = narrow(o.ns);
+        base_.ns = narrow(o.queue());
         base_.guest_pid = o.guest_pid;
         // The Claude Code window that started the job (the mod finds its own job by it); the WSL shim passes it on.
         std::string agent = narrow(env(L"CLAUDE_CODE_SESSION_ID"));
@@ -577,7 +580,7 @@ dm::JobLine job_line(const Options& o, const std::string& started_at, int slot, 
     j.command = job_command(o);
     j.repo = job_repo(o);
     j.side = o.side.empty() ? "windows" : narrow(o.side);
-    j.ns = narrow(o.ns);
+    j.ns = narrow(o.queue());
     if (slot >= 0) j.slot = slot;
     j.waited_s = waited;
     j.ran_s = ran;
@@ -995,9 +998,9 @@ int cmd_status(const Options& o) {
     // (a holder whose record is gone still holds it), so its job never vanishes.
     int probed = dm::slots_to_probe(o.slots, pass.seen);
     for (int i = probed; i < 64; ++i)
-        if (slot_exists(o.ns, i)) probed = i + 1;
+        if (slot_exists(o.queue(), i)) probed = i + 1;
     for (int i = 0; i < probed; ++i) {
-        HANDLE h = open_slot(o.ns, i);
+        HANDLE h = open_slot(o.queue(), i);
         if (!h) {  // can't be told; the text count has always treated it as free
             held.push_back(std::nullopt);
             continue;
@@ -1024,7 +1027,7 @@ int cmd_status(const Options& o) {
     if (logger) CloseHandle(logger);
     if (o.json) {
         dm::StatusInput in;
-        in.ns = narrow(o.ns);
+        in.ns = narrow(o.queue());
         in.at = utc_now();
         in.busy = held;
         in.limit = o.slots;
@@ -1050,6 +1053,16 @@ int cmd_status(const Options& o) {
     std::cout << "logger: " << logger_says;
     if (logger_says == "unknown") std::cout << " (error " << logger_error << " opening its mutex)";
     std::cout << "\n";
+    if (o.ns == L"Bosun")
+        for (const auto& queue : o.lanes) {
+            Options other = o;
+            other.lane = queue;
+            RecordsPass lane = sweep_records(other);
+            auto count = [&](const char* kind) {
+                return std::count_if(lane.seen.begin(), lane.seen.end(), [&](const dm::SeenRecord& s) { return s.record.kind == kind && s.state != dm::RecordState::Stale; });
+            };
+            std::cout << "lane " << narrow(queue).substr(6) << ": " << (count("holder") ? "busy" : "free") << ", " << count("waiter") << " waiting\n";
+        }
     if (!pass.readable) std::cout << "records: unavailable (" << narrow(records_dir(o).wstring()) << " can't be read), so who holds and waits can't be named\n";
     return 0;
 }
@@ -1952,8 +1965,19 @@ int cmd_instances(const Options& o) {
     auto parent = dm::parents_of(infos);
     auto agents = dm::instance_roots(infos, parent);
 
-    // The jobs holding slots, from the queue's records: both sides', since the queue is one, kept here.
+    // The jobs holding slots, from the queue's records: both sides', since the queue is one, kept here. Those in a lane of
+    // their own are listed with them.
     RecordsPass pass = sweep_records(o);
+    if (o.ns == L"Bosun")
+        for (const auto& queue : [&] { auto all = o.lanes; all.push_back(o.ns); return all; }()) {
+            if (queue == o.queue()) continue;
+            Options other = o;
+            other.lane = queue;
+            RecordsPass more = sweep_records(other);
+            pass.readable = pass.readable && more.readable;
+            pass.skipped += more.skipped;
+            pass.seen.insert(pass.seen.end(), more.seen.begin(), more.seen.end());
+        }
     if (!pass.readable) doc.problems.push_back({"queue-records", narrow(records_dir(o).wstring()) + " can't be read, so no job can be named"});
     else if (pass.skipped) doc.problems.push_back({"queue-records", std::to_string(pass.skipped) + " of the queue's records couldn't be read"});
     std::vector<dm::SlotRecord> holders;
@@ -2450,6 +2474,17 @@ void apply_limits(Options& o) {
         else if (key == "min_guest_mb") o.min_guest_mb = r.value;
         resolved[key] = r;
     }
+    // A repo with a lane of its own takes its place there, one job at a time; another queue named with --ns is left alone.
+    // A lane named so (`status --ns Bosun.OS`) is the same lane, with its one slot.
+    if (c.exists && c.readable && c.file.valid)
+        for (const auto& [key, v] : c.file.unknown) {
+            if (key != "lanes" || v.kind != dm::FlatValue::String) continue;
+            for (const auto& name : dm::lane_names(v.text)) o.lanes.push_back(L"Bosun." + widen(name));
+            if (std::find(o.lanes.begin(), o.lanes.end(), o.ns) != o.lanes.end()) o.lane = std::exchange(o.ns, L"Bosun");
+            else if (o.ns == L"Bosun")
+                if (auto lane = dm::lane_of(job_repo(o), v.text)) o.lane = L"Bosun." + widen(*lane);
+            if (!o.lane.empty()) o.slots = 1;
+        }
     // Said after the limits are resolved, so each warning names what the command runs on instead (round 5).
     auto in_use = [&](const std::string& key) {
         const dm::ResolvedLimit& r = resolved.at(key);

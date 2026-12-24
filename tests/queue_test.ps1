@@ -1087,6 +1087,34 @@ if ($SkipWsl) {
   }
 }
 
+# A repo with a lane of its own (config.json's `lanes`) waits only for itself: not for a full shared queue, and one job
+# at a time. A job inside its job passes through, and another repo stays in the shared queue.
+$laneRepo = Join-Path $work 'lane'; $otherRepo = Join-Path $work 'other'
+$null = New-Item -ItemType Directory -Force (Join-Path $laneRepo '.git'), (Join-Path $otherRepo '.git'), (Join-Path $env:LOCALAPPDATA 'Bosun')
+$laneConfig = Join-Path $env:LOCALAPPDATA 'Bosun\config.json'
+$lane = "T$PID"
+[IO.File]::WriteAllText($laneConfig, (@{ schema_version = 1; lanes = "$lane=$laneRepo" } | ConvertTo-Json))
+try {
+  $f = Join-Path $work 'lane.txt'
+  $clock = [Diagnostics.Stopwatch]::StartNew()
+  $jobs = 1..2 | ForEach-Object { Start-Process $bosun -WorkingDirectory $laneRepo -ArgumentList 'run','--slots','5','--max-wait','30','--',(Q $sleeper),(Q $f),'700' -PassThru -WindowStyle Hidden }
+  $jobs | Wait-Process -Timeout 30
+  $o = MaxOverlap $f
+  Check ($o -eq 1 -and @(Get-Content -LiteralPath $f).Count -eq 4) "two jobs of a repo with a lane run one after the other, whatever --slots says (overlap $o)"
+  $mine = @(Job-Lines | Where-Object { $_.ns -eq "Bosun.$lane" })
+  Check ($mine.Count -eq 2) "and their lines name the lane ($($mine.Count))"
+  Push-Location $laneRepo
+  $inner = & $bosun run --max-wait 5 -- $bosun run --max-wait 5 -- cmd.exe /c echo inner 2>&1 | Out-String
+  $here = & $bosun status --json | ConvertFrom-Json
+  Pop-Location
+  Check ($inner -match 'inner' -and $inner -notmatch 'waited') 'a job started inside it passes through'
+  Push-Location $otherRepo
+  $there = & $bosun status --json | ConvertFrom-Json
+  $named = & $bosun status --ns "Bosun.$lane" --json | ConvertFrom-Json
+  Pop-Location
+  Check ($here.ns -eq "Bosun.$lane" -and @($here.slots).Count -eq 1 -and $named.ns -eq $here.ns -and @($named.slots).Count -eq 1 -and $there.ns -eq 'Bosun') "status shows its lane there and the shared queue elsewhere ($($here.ns), $($named.ns), $($there.ns))"
+} finally { Remove-Item -LiteralPath $laneConfig -Force -ErrorAction Ignore }
+
 } finally {
   Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction Ignore
 }

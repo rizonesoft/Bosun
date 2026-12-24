@@ -1052,6 +1052,41 @@ inline std::string repo_key(std::string p) {
     return p.size() >= 2 && p[1] == ':' ? lower(p) : p;
 }
 
+// The lane of a repo that has one to itself, or nothing: its jobs wait only for each other, one at a time, and nobody
+// else's job goes there. `lanes` in config.json names them: "OS=/home/x/OS,/home/x/os-*;SDK=/home/x/SDK", where a * at the
+// end takes every folder that begins so. Impossible OS had a job in the shared line for 29 of 40 hours on 2026-12-24.
+inline std::optional<std::string> lane_of(const std::optional<std::string>& repo, const std::string& lanes) {
+    if (!repo) return std::nullopt;
+    const std::string own = repo_key(*repo);
+    std::istringstream all(lanes);
+    for (std::string lane; std::getline(all, lane, ';');) {
+        const size_t eq = lane.find('=');
+        if (eq == std::string::npos || eq == 0) continue;
+        std::istringstream folders(lane.substr(eq + 1));
+        for (std::string folder; std::getline(folders, folder, ',');) {
+            const bool many = !folder.empty() && folder.back() == '*';
+            if (many) folder.pop_back();
+            if (folder.empty()) continue;
+            std::string key = repo_key(folder);
+            if (many && folder.size() > 1 && (folder.back() == '/' || folder.back() == '\\')) key += '/';  // what is inside that folder
+            if (many ? own.compare(0, key.size(), key) == 0 : own == key) return lane.substr(0, eq);
+        }
+    }
+    return std::nullopt;
+}
+
+// Every lane that `lanes` names, once each, as it is written.
+inline std::vector<std::string> lane_names(const std::string& lanes) {
+    std::vector<std::string> names;
+    std::istringstream all(lanes);
+    for (std::string lane; std::getline(all, lane, ';');) {
+        const size_t eq = lane.find('=');
+        if (eq == std::string::npos || eq == 0) continue;
+        if (std::find(names.begin(), names.end(), lane.substr(0, eq)) == names.end()) names.push_back(lane.substr(0, eq));
+    }
+    return names;
+}
+
 // Whether two jobs belong together: the same repo, or the same Claude session, which works on one repo and also starts jobs
 // in scratch copies of it (on 2026-12-23 one session held both slots that way, as two repos).
 struct JobOwner {

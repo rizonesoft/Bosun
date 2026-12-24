@@ -296,6 +296,15 @@ static void records() {
     CHECK(dm::repo_key("\\\\wsl.localhost\\Ubuntu\\home\\x\\Os") == "/home/x/Os");
     CHECK(dm::repo_key("/home/x/Os") != dm::repo_key("/home/x/os") && dm::repo_key("/mnt/data/x") == "/mnt/data/x");
 
+    // A repo with a lane of its own is known by its folder, however a side spells it, and by a * for its other checkouts.
+    const std::string lanes = "OS=/home/x/OS,/home/x/os-*;SDK=D:\\Sdk;=/home/x/none;bad";
+    CHECK(dm::lane_of("/home/x/OS", lanes) == "OS" && dm::lane_of("\\\\wsl.localhost\\Ubuntu\\home\\x\\OS", lanes) == "OS");
+    CHECK(dm::lane_of("/home/x/os-land", lanes) == "OS" && dm::lane_of("/mnt/d/sdk", lanes) == "SDK");
+    CHECK(!dm::lane_of("/home/x/OS2", lanes) && !dm::lane_of("/home/x/none", lanes) && !dm::lane_of(std::nullopt, lanes));
+    CHECK(dm::lane_of("/home/x/os/a", "OS=/home/x/os/*") == "OS" && !dm::lane_of("/home/x/os-b", "OS=/home/x/os/*") && !dm::lane_of("/home/x/os", "OS=/home/x/os/*"));
+    CHECK(dm::lane_names(lanes + ";OS=/home/y") == std::vector<std::string>({"OS", "SDK"}) && dm::lane_names("").empty());
+    CHECK(!dm::lane_of("/home/x/OS", "") && !dm::lane_of("/home/x/OS", "OS=*;X=,"));
+
     // A freed slot goes to a repo that runs nothing before a second job of a repo that runs one.
     auto job = [&](const char* kind, std::optional<std::string> repo, dm::RecordState state = dm::RecordState::Live, const char* why = "slot") {
         dm::SlotRecord r = std::string(kind) == "holder" ? h : w;
