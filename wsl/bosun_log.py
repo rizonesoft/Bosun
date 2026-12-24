@@ -1602,9 +1602,20 @@ def main(argv):
         doc = instances()
         sys.stdout.write(json.dumps(doc, separators=(",", ":"), ensure_ascii=False) + "\n" if "--json" in argv else instances_text(doc))
         return 0
+    if "--help" in argv or "-h" in argv:
+        print(__doc__)
+        return 0
     if len(argv) < 2:
         print(__doc__, file=sys.stderr)
         return 64
+    # A word that begins with a dash is never the folder: `--help` once was, and wrote its logs into a checkout (2026-12-24).
+    known = {"--interval": 1, "--mountinfo": 1, "--once": 0}
+    rest = argv[2:]
+    while rest and rest[0] in known:
+        del rest[:1 + known[rest[0]]]
+    if argv[1].startswith("-") or rest:
+        print(f"[bosun] unknown argument: {argv[1] if argv[1].startswith('-') else rest[0]}\n{__doc__}", file=sys.stderr)
+        return 2
     given = argv[1]
     interval = int(argv[argv.index("--interval") + 1]) if "--interval" in argv else 30
     once = "--once" in argv

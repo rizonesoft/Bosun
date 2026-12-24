@@ -51,6 +51,18 @@ def _posix_scratch_dir(name: str) -> str:
     return str(scratch_dir(name, root=tempfile.gettempdir()))
 
 
+class ArgumentTests(unittest.TestCase):
+    """A word that begins with a dash is never the log folder: `--help` was, on 2026-12-24."""
+    def test_help_and_unknown_words_write_nothing(self):
+        folder = str(scratch_dir("arguments"))
+        self.addCleanup(shutil.rmtree, folder, True)
+        tool = os.path.abspath(dl.__file__)
+        for args, code in ((["--help"], 0), (["-h"], 0), (["--folder"], 2), (["logs", "--onse"], 2), (["logs", "more"], 2)):
+            done = subprocess.run([sys.executable, tool, *args], cwd=folder, capture_output=True, text=True, timeout=30)
+            self.assertEqual((done.returncode, os.listdir(folder)), (code, []), args)
+            self.assertIn("usage: bosun_log.py", done.stdout if code == 0 else done.stderr)
+
+
 class RepoForDir(unittest.TestCase):
     def test_walks_up_to_nearest_git(self):
         gits = {"/home/u/projects/app"}
