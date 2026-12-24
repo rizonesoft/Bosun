@@ -69,7 +69,7 @@ Then `/bosun` opens its pane. A window whose job waits in line shows its place i
 ## How does the queue decide?
 
 - There are 2 slots by default, shared by Windows and WSL.
-- Waiting jobs form one line: a freed slot goes to the job that has waited longest, on either side. A repo that already runs a job leaves it to a job of a repo that runs none, so one busy repo never holds a second slot while another repo waits. Jobs a Claude session starts in scratch copies of its repo count as that repo's. A job that its own memory floor keeps out of a free slot steps aside, so the next job in line can take that slot, and rejoins at the back.
+- Waiting jobs form one line: a freed slot goes to the job that has waited longest, on either side. A repo that already runs a job leaves it to a job of a repo that runs none, so one busy repo never holds a second slot while another repo waits; a job that leaves a slot that way keeps its age, and has the next one it may take. Jobs a Claude session starts in scratch copies of its repo count as that repo's. A job that its own memory floor keeps out of a free slot steps aside, so the next job in line can take that slot, and rejoins at the back.
 - A job that hangs does not hold the line: after 30 minutes in which it used under 1% of one processor it gives its place up and goes on without it (`BOSUN_IDLE_S`), and after 12 hours it is stopped with exit 124 (`BOSUN_MAX_RUN_S`). 0 turns either off.
 - The first slot always admits a job. The second needs 6 GB available on Windows, and in WSL also 3 GB available inside the VM.
 - After 15 minutes a waiting job starts anyway, with a warning.

@@ -25,6 +25,7 @@ Notable changes to Bosun are recorded here. The format follows [Keep a Changelog
 
 ### Fixed
 
+- A waiting job that leaves a slot to another repo's job no longer loses its turn. It went to the back of the line while `bosun status` still showed it first, so the oldest jobs of a busy repo could wait for hours behind newer ones. A freed slot now goes to the job that came first among those whose turn it can be.
 - `bosun run` in WSL, killed outright while it waits (SIGKILL, as a test helper sends on a timeout), leaves its place in line within seconds. It kept it for up to the 12 hour wait.
 - The WSL logger's instances report now names its distro from the installer's `BOSUN_DISTRO`, as its throttle already did. A systemd user service is not given `WSL_DISTRO_NAME`, so the report named no distro and was written to `instances-wsl-default.json`.
 - The Bosun Panel design, interface spec, mockup and implementation plan.

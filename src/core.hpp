@@ -1077,9 +1077,42 @@ inline bool leaves_slot(const JobOwner& own, const std::vector<SeenRecord>& seen
     });
 }
 
+// Whether one waiting job came before another; its process's start (in 100 ns) settles two of the same second. `bosun
+// status` shows the line in this order, and a freed slot is given in it.
+inline bool came_before(const SlotRecord& a, const SlotRecord& b) {
+    if (a.started_at != b.started_at) return a.started_at < b.started_at;
+    if (a.process_start != b.process_start) return a.process_start < b.process_start;
+    return a.pid < b.pid;
+}
+
+// Whether the waiting job `self`, at the front of the line, leaves a free slot to another job: to one whose owner runs
+// nothing while its own runs a job, as above, and between two that are alike there, to the one that came first. The
+// kernel's line can't say who that is: a job that steps aside rejoins it at the back, which on 2026-12-24 kept two jobs
+// of a busy repo waiting for four hours while newer ones of other repos, and of its own, went ahead.
+inline bool leaves_slot(const SlotRecord& self, const std::vector<SeenRecord>& seen) {
+    const JobOwner own{self.repo, self.agent_session};
+    if (leaves_slot(own, seen)) return true;
+    auto holds = [&](auto&& match) {
+        return std::any_of(seen.begin(), seen.end(), [&](const SeenRecord& s) {
+            return s.state != RecordState::Stale && s.record.kind == "holder" && match(s.record);
+        });
+    };
+    auto runs = [&](const JobOwner& who) { return holds([&](const SlotRecord& h) { return same_owner(who, {h.repo, h.agent_session}); }); };
+    const bool self_runs = runs(own);
+    return std::any_of(seen.begin(), seen.end(), [&](const SeenRecord& s) {
+        const SlotRecord& r = s.record;
+        return s.state == RecordState::Live && r.kind == "waiter" && r.waiting_for.value_or("slot") == "slot" && came_before(r, self) &&
+               runs({r.repo, r.agent_session}) == self_runs &&
+               !holds([&](const SlotRecord& h) { return h.pid == r.pid && h.process_start == r.process_start; });  // it has its slot
+    });
+}
+
 // How often a job may step aside for others before it takes the free slot after all (each time is at least half a
 // second), so a waiter that never comes for its turn, or a record that says the wrong thing, can't leave a slot empty.
+// The count is for one free slot: a job that last stepped aside longer ago than kStepsForgottenS counts from nothing, or
+// a long wait would use its steps up and then take a slot out of turn.
 constexpr int kMaxStepsAside = 20;
+constexpr int kStepsForgottenS = 30;
 
 struct GuestFigures {
     uint64_t available_mb = 0, total_mb = 0, min_guest_mb = 0;
@@ -1330,10 +1363,7 @@ inline StatusView status_view(const StatusInput& in) {
             v.waiters.push_back(s);
         }
     }
-    std::sort(v.waiters.begin(), v.waiters.end(), [](const SeenRecord& a, const SeenRecord& b) {
-        if (a.record.started_at != b.record.started_at) return a.record.started_at < b.record.started_at;
-        return a.record.pid < b.record.pid;
-    });
+    std::sort(v.waiters.begin(), v.waiters.end(), [](const SeenRecord& a, const SeenRecord& b) { return came_before(a.record, b.record); });
     return v;
 }
 

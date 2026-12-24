@@ -321,6 +321,27 @@ static void records() {
     CHECK(dm::leaves_slot({"copy", "s1"}, {by(job("holder", "a"), "s1"), by(job("waiter", "b"), "s2")}));
     CHECK(!dm::leaves_slot({"a", "s1"}, {by(job("holder", "a"), "s1"), by(job("waiter", "copy"), "s1")}));
 
+    // Between jobs alike in that, the one that came first has the slot, wherever it stands in the kernel's line.
+    auto at = [](dm::SeenRecord s, const char* started, int64_t pid) {
+        s.record.started_at = started;
+        s.record.pid = pid;
+        return s;
+    };
+    const char *t1 = "2026-12-24T05:10:37Z", *t2 = "2026-12-24T08:15:47Z";
+    const dm::SlotRecord young = at(job("waiter", "a"), t2, 9).record, old = at(job("waiter", "a"), t1, 5).record;
+    CHECK(dm::leaves_slot(young, {job("holder", "z"), at(job("waiter", "b"), t1, 5), at(job("waiter", "a"), t2, 9)}));
+    CHECK(!dm::leaves_slot(old, {job("holder", "z"), at(job("waiter", "a"), t1, 5), at(job("waiter", "b"), t2, 9)}));
+    CHECK(dm::leaves_slot(young, {at(job("waiter", "a"), t1, 5), at(job("waiter", "a"), t2, 9)}));  // its own repo's older job
+    CHECK(dm::leaves_slot(young, {at(job("waiter", "b"), t2, 5)}) && !dm::leaves_slot(young, {at(job("waiter", "b"), t2, 9)}));  // the same second
+    dm::SeenRecord moment = at(job("waiter", "b"), t2, 12);  // a higher process id, and yet it began first
+    moment.record.process_start = young.process_start - 1;
+    CHECK(dm::leaves_slot(young, {moment}) && !dm::leaves_slot(moment.record, {at(job("waiter", "a"), t2, 9)}));
+    CHECK(!dm::leaves_slot(young, {job("holder", "b"), at(job("waiter", "b"), t1, 5)}));  // an older job of a busy repo has no turn before it
+    CHECK(dm::leaves_slot(old, {job("holder", "a"), at(job("waiter", "b"), t2, 9)}));     // and its age doesn't beat a repo that runs none
+    CHECK(!dm::leaves_slot(young, {at(job("waiter", "b", dm::RecordState::Live, "memory"), t1, 5)}));
+    CHECK(!dm::leaves_slot(young, {at(job("waiter", "b", dm::RecordState::Stale), t1, 5)}));
+    CHECK(!dm::leaves_slot(young, {at(job("holder", "z"), t1, 5), at(job("waiter", "z"), t1, 5)}));  // a record left behind by a job that has its slot
+
     // The §3 fields round-trip: a holder's acquisition, command start and guest floor; a waiter's reason and limits.
     dm::SlotRecord t = h;
     t.acquired_at = "2026-11-13T04:00:05Z";

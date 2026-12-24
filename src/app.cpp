@@ -225,7 +225,7 @@ constexpr int kSkipped = 75;  // bosun run's exit code for a skipped job (EX_TEM
 // it is marked skipped instead, and the caller starts nothing. `reason` hears
 // why it waits ("slot" while every slot it may take is held, "memory" while a free slot's floor is unmet) each time
 // that changes, so the waiter's record says why without being rewritten on every poll. `leaves` says whether a free slot
-// belongs to another repo's job first (dm::leaves_slot); the mutexes alone still decide who holds a slot. `taken` runs
+// is another job's turn first (dm::leaves_slot); the mutexes alone still decide who holds a slot. `taken` runs
 // with the slot and the line both held, to write the holder's record: the next job in line then always sees it.
 Slot acquire_slot(const Options& o, const std::function<void(const char*)>& reason = {}, const std::function<bool()>& leaves = {},
                   const std::function<void(int)>& taken_slot = {}) {
@@ -253,6 +253,7 @@ Slot acquire_slot(const Options& o, const std::function<void(const char*)>& reas
     };
     const char* why = "slot";
     int steps_aside = 0;
+    auto last_aside = start;
     for (bool in_line = false;;) {
         auto waited_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
         bool over = o.max_wait_s && static_cast<uint64_t>(waited_ms) >= o.max_wait_s * 1000;
@@ -278,9 +279,12 @@ Slot acquire_slot(const Options& o, const std::function<void(const char*)>& reas
                 DWORD w = WaitForSingleObject(handles[i], 0);
                 if (w != WAIT_OBJECT_0 && w != WAIT_ABANDONED) continue;
                 if (dm::slot_admits(i, available_mb(), o.min_avail_mb, o.or_skip)) {
+                    auto now = std::chrono::steady_clock::now();
+                    if (now - last_aside > std::chrono::seconds(dm::kStepsForgottenS)) steps_aside = 0;
                     if (steps_aside < dm::kMaxStepsAside && leaves && leaves()) {
                         ReleaseMutex(handles[i]);
                         ++steps_aside;
+                        last_aside = now;
                         aside = true;
                         why = "slot";
                         break;
@@ -298,7 +302,8 @@ Slot acquire_slot(const Options& o, const std::function<void(const char*)>& reas
             told = why;
             // A slot is free but this job's own memory floor is unmet: it steps aside, so the next job in line, whose
             // floor may be lower, can take that slot, and rejoins the line at the back. Only a job waiting for a slot
-            // keeps its place at the front. A job that leaves the slot to a repo that runs nothing goes to the back too.
+            // keeps its place at the front. A job that leaves the slot to another goes to the back too, and loses nothing
+            // by it: whoever is at the front leaves a free slot to the job whose turn it is (dm::leaves_slot).
             if (aside || std::strcmp(why, "memory") == 0) {
                 ReleaseMutex(line);
                 in_line = false;
@@ -399,7 +404,7 @@ class Records {
         max_wait_s_ = o.max_wait_s;
         min_guest_mb_ = o.min_guest_mb;
     }
-    dm::JobOwner owner() const { return {base_.repo, base_.agent_session}; }
+    const dm::SlotRecord& self() const { return base_; }
     // Written as the wait starts and rewritten (temporary file, then replace) each time its reason changes.
     // Every change goes under one lock: a cancelled wait's console handler runs done() on another thread while the
     // waiting thread may be rewriting the waiter's reason (round 1 of D01 T01 §3). Once done() has run, nothing is
@@ -835,7 +840,7 @@ int cmd_run(const Options& o) {
     SetConsoleCtrlHandler(cancel_wait, TRUE);
     records.waiting();
     Slot slot = acquire_slot(o, [&](const char* why) { records.waiting(why); },
-                             [&, own = records.owner()] { return dm::leaves_slot(own, sweep_records(o).seen); },
+                             [&] { return dm::leaves_slot(records.self(), sweep_records(o).seen); },
                              [&](int i) { records.holding(i); });
     int waiting = 0;
     if (!g_wait.phase.compare_exchange_strong(waiting, 1)) Sleep(INFINITE);  // cancelled meanwhile: its handler exits
@@ -887,7 +892,7 @@ int cmd_acquire(const Options& o) {
     Records records(job);
     records.waiting();
     Slot slot = acquire_slot(o, [&](const char* why) { records.waiting(why); },
-                             [&, own = records.owner()] { return dm::leaves_slot(own, sweep_records(o).seen); },
+                             [&] { return dm::leaves_slot(records.self(), sweep_records(o).seen); },
                              [&](int i) { records.holding(i); });
     if (slot.skipped) {
         records.done();

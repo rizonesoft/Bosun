@@ -232,6 +232,24 @@ Check ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath (Join-Path $work 'skip6.
 $blocked | Wait-Process -Timeout 20
 Check ($blocked.ExitCode -eq 75) "and the job that stepped aside still skips at its deadline (got $($blocked.ExitCode))"
 
+# A job that leaves a slot to a repo that runs nothing keeps its turn: once that repo's job is done, the slot goes to it
+# and not to a newer job that stood behind it. Repo a runs a long job; c's short one frees the slot that b1 then takes.
+$turns = @{ a0 = 'a', 16000; c0 = 'c', 6000; a1 = 'a', 1500; b1 = 'b', 1500; a2 = 'a', 1500 }
+$session = $env:CLAUDE_CODE_SESSION_ID
+$env:CLAUDE_CODE_SESSION_ID = $null  # one session's jobs count as one repo's
+$procs = foreach ($name in 'a0', 'c0', 'a1', 'b1', 'a2') {
+  $repo, $ms = $turns[$name]
+  Start-Process $bosun -ArgumentList 'run','--ns',$ns,'--slots','2','--min-avail-mb','0','--repo',$repo,'--',(Q $sleeper),(Q (Join-Path $work "turn-$name.txt")),"$ms" -PassThru -WindowStyle Hidden
+  Start-Sleep -Milliseconds 1100  # records are stamped in whole seconds
+}
+$null = Wait-Until { (Test-Path -LiteralPath "$work\turn-a1.txt") -and (Test-Path -LiteralPath "$work\turn-a2.txt") } 25000
+$began = @{}
+foreach ($name in 'a1', 'b1', 'a2') { $began[$name] = (Get-Item -LiteralPath "$work\turn-$name.txt" -ErrorAction Ignore).CreationTimeUtc }
+Check ($began.b1 -and $began.a1 -and $began.b1 -lt $began.a1) 'a repo that runs nothing has the freed slot first'
+Check ($began.a1 -and $began.a2 -and $began.a1 -lt $began.a2) 'and the job that left it the slot goes before a newer one'
+$procs | Wait-Process -Timeout 30
+$env:CLAUDE_CODE_SESSION_ID = $session
+
 # A job in one namespace takes its place in another, and still passes through in its own.
 $other = "${ns}Other"
 $holder = Start-Process $bosun -ArgumentList 'run','--ns',$other,'--slots','1','--min-avail-mb','0','--',(Q $sleeper),(Q (Join-Path $work 'other0.txt')),'6000' -PassThru -WindowStyle Hidden
