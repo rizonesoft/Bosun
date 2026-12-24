@@ -303,6 +303,9 @@ static void records() {
     CHECK(!dm::lane_of("/home/x/OS2", lanes) && !dm::lane_of("/home/x/none", lanes) && !dm::lane_of(std::nullopt, lanes));
     CHECK(dm::lane_of("/home/x/os/a", "OS=/home/x/os/*") == "OS" && !dm::lane_of("/home/x/os-b", "OS=/home/x/os/*") && !dm::lane_of("/home/x/os", "OS=/home/x/os/*"));
     CHECK(dm::lane_names(lanes + ";OS=/home/y") == std::vector<std::string>({"OS", "SDK"}) && dm::lane_names("").empty());
+    // A scratch copy goes in the lane its session names; a repo's own lane comes first, and a name that is no lane is ignored.
+    CHECK(dm::lane_for("/tmp/copy", "SDK", lanes) == "SDK" && dm::lane_for(std::nullopt, "OS", lanes) == "OS" && dm::lane_for("/home/x/OS", "SDK", lanes) == "OS");
+    CHECK(!dm::lane_for("/tmp/copy", "Sounds", lanes) && !dm::lane_for("/tmp/copy", std::nullopt, lanes) && !dm::lane_for("/tmp/copy", "", lanes) && !dm::lane_for("/tmp/copy", "SDK", ""));
     CHECK(!dm::lane_of("/home/x/OS", "") && !dm::lane_of("/home/x/OS", "OS=*;X=,"));
 
     // A freed slot goes to a repo that runs nothing before a second job of a repo that runs one.

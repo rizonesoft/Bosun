@@ -13,6 +13,9 @@ EXE="${explicit_exe:-${BOSUN_EXE:-bosun.exe}}"
 export BOSUN_EXE="$EXE"  # A nested shim must use the same executable.
 # The Claude Code window a job comes from reaches bosun.exe, which keeps it in the job's record and marks that window's
 # own jobs in status (the Claude Code mod); a Linux variable crosses to a Windows process only through WSLENV.
+if [ -n "${BOSUN_LANE:-}" ]; then  # the lane this session's jobs belong to, wherever they are built
+  case ":${WSLENV:-}:" in *:BOSUN_LANE:*) ;; *) export WSLENV="${WSLENV:+$WSLENV:}BOSUN_LANE" ;; esac
+fi
 if [ -n "${CLAUDE_CODE_SESSION_ID:-}" ]; then
   case ":${WSLENV:-}:" in *:CLAUDE_CODE_SESSION_ID:*) ;; *) export WSLENV="${WSLENV:+$WSLENV:}CLAUDE_CODE_SESSION_ID" ;; esac
 fi

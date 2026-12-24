@@ -2482,7 +2482,7 @@ void apply_limits(Options& o) {
             for (const auto& name : dm::lane_names(v.text)) o.lanes.push_back(L"Bosun." + widen(name));
             if (std::find(o.lanes.begin(), o.lanes.end(), o.ns) != o.lanes.end()) o.lane = std::exchange(o.ns, L"Bosun");
             else if (o.ns == L"Bosun")
-                if (auto lane = dm::lane_of(job_repo(o), v.text)) o.lane = L"Bosun." + widen(*lane);
+                if (auto lane = dm::lane_for(job_repo(o), env_text("BOSUN_LANE"), v.text)) o.lane = L"Bosun." + widen(*lane);
             if (!o.lane.empty()) o.slots = 1;
         }
     // Said after the limits are resolved, so each warning names what the command runs on instead (round 5).

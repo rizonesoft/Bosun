@@ -1111,6 +1111,10 @@ try {
   Push-Location $otherRepo
   $there = & $bosun status --json | ConvertFrom-Json
   $named = & $bosun status --ns "Bosun.$lane" --json | ConvertFrom-Json
+  $env:BOSUN_LANE = $lane; $copy = & $bosun status --json | ConvertFrom-Json
+  $env:BOSUN_LANE = 'nosuch'; $wrong = & $bosun status --json | ConvertFrom-Json
+  Remove-Item Env:BOSUN_LANE
+  Check ($copy.ns -eq "Bosun.$lane" -and $wrong.ns -eq 'Bosun') "BOSUN_LANE puts a job from another folder in the lane it names, and a name that is no lane does nothing ($($copy.ns), $($wrong.ns))"
   Pop-Location
   Check ($here.ns -eq "Bosun.$lane" -and @($here.slots).Count -eq 1 -and $named.ns -eq $here.ns -and @($named.slots).Count -eq 1 -and $there.ns -eq 'Bosun') "status shows its lane there and the shared queue elsewhere ($($here.ns), $($named.ns), $($there.ns))"
 } finally { Remove-Item -LiteralPath $laneConfig -Force -ErrorAction Ignore }

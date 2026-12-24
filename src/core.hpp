@@ -1087,6 +1087,14 @@ inline std::vector<std::string> lane_names(const std::string& lanes) {
     return names;
 }
 
+// The lane of a job: its repo's own, else the one its session names in BOSUN_LANE. Work on a repo is also built in scratch
+// copies of it, whose folder says nothing about whose they are. A name that is no lane is ignored: nobody makes one that way.
+inline std::optional<std::string> lane_for(const std::optional<std::string>& repo, const std::optional<std::string>& named, const std::string& lanes) {
+    if (auto own = lane_of(repo, lanes)) return own;
+    const auto names = lane_names(lanes);
+    return named && std::find(names.begin(), names.end(), *named) != names.end() ? named : std::nullopt;
+}
+
 // Whether two jobs belong together: the same repo, or the same Claude session, which works on one repo and also starts jobs
 // in scratch copies of it (on 2026-12-23 one session held both slots that way, as two repos).
 struct JobOwner {
