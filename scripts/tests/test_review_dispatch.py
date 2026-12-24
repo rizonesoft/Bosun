@@ -1619,7 +1619,7 @@ class RepositoryPin(unittest.TestCase):
         with open(REPO_PIN, "rb") as handle:
             pin = tomllib.load(handle)
         self.assertEqual(set(pin["reviewers"]), {"astra"})
-        self.assertEqual(pin["reviewers"]["astra"], {"cli": "codex", "model": "gpt-6.2-astra", "effort": "medium"})
+        self.assertEqual(pin["reviewers"]["astra"], {"cli": "codex", "model": "gpt-6.3-astra", "effort": "medium"})
         self.assertEqual(pin["routes"], {"claude": ["astra"],
                                        "gemini": ["astra"]})
         schedule = pin["schedule"]
