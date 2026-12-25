@@ -7,7 +7,7 @@ checkout there as it is now, uncommitted changes included, and takes no slot and
 BOSUN_SUITE_HOST in ~/.config/bosun/env names the machine (an ssh name that needs no password), and BOSUN_SUITE_IMAGE the
 Docker image that holds the tests' tools. Without files it runs every test_*.py in tests/ and scripts/tests/. Each file
 has a copy of the checkout of its own, so no two can meet in one folder. The longest files start first, by their last
-time there. -e gives the tests a setting, such as -e CONCLAVE_FULL_TESTS=1 for those that are skipped otherwise. One suite runs there at a time; the next waits for it. Ignored files and .env files stay home.
+time there. -e gives the tests a setting, such as -e CONCLAVE_FULL_TESTS=1 for those that are skipped otherwise. Suites of several checkouts share that machine's places, one place for each file; a second suite of the same checkout waits for the first. Ignored files and .env files stay home.
 
 Its answer is the answer: 0 when every file passed, 1 with the output of each file that failed, or in which every test was skipped. A test that needs a tool
 or folder the container lacks fails there: run that file here. Exit 69 means it never ran there: no machine named, or it
@@ -35,7 +35,7 @@ NOT_RUN = 69
 
 # What runs on the other machine. It lives as long as this side's pipe is open: a caller that is killed takes its suite along.
 FAR = r'''
-import concurrent.futures, fcntl, json, os, pathlib, re, shutil, subprocess, sys, threading, time
+import concurrent.futures, fcntl, json, os, pathlib, random, re, shutil, subprocess, sys, threading, time
 base = pathlib.Path.home() / ".cache/bosun-suite"
 base.mkdir(parents=True, exist_ok=True)
 def say(**kv):
@@ -57,11 +57,11 @@ if docker("image", "inspect", job["image"]).returncode:
 threading.Thread(target=pipe, daemon=True).start()
 late = threading.Timer(job["limit"], gone)
 late.daemon = True
-lock = open(base / "lock", "w")
+lock = open(base / (job["place"] + ".lock"), "w")
 try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 except OSError:
-    say(note="another suite runs there: waiting for it"); fcntl.flock(lock, fcntl.LOCK_EX)
-late.start()                                     # whatever hangs, the next suite gets its turn
+    say(note="another suite of this checkout runs there: waiting for it"); fcntl.flock(lock, fcntl.LOCK_EX)
+late.start()                                     # whatever hangs, the next one gets its turn
 for old in base.iterdir():                       # scratch checkouts come and go
     if old.is_dir() and old.name != job["place"] and time.time() - old.stat().st_mtime > 7 * 86400: shutil.rmtree(old, ignore_errors=True)
 place = base / job["place"]
@@ -81,11 +81,20 @@ files = sorted(job["files"], key=lambda f: (-times.get(f, 9999), f))
 workers = max(1, os.cpu_count() - 2)
 memory = int(next(l for l in open("/proc/meminfo") if l.startswith("MemAvailable")).split()[1]) * 3 // 4
 with starting:
-    r = docker("run", "-d", "--rm", "--init", "--name", name, "--cpus", str(workers), "--cpu-shares", "128", "--memory", f"{memory}k",
+    r = docker("run", "-d", "--rm", "--init", "--name", name, "--cpus", str(workers), "--cpu-shares", "128", "--memory", f"{memory}k", "--oom-score-adj", "1000",
                "-v", f"{place}:/src:ro", job["image"], "sleep", str(job["limit"]))
 if r.returncode:
     say(no="the container does not start: " + r.stderr.strip()[-300:]); sys.exit()
+def free_place():                                # one of the places all suites share; a lock goes with the process that holds it
+    while True:
+        for n in random.sample(range(workers), workers):
+            place = open(base / f"place-{n}", "w")
+            try: fcntl.flock(place, fcntl.LOCK_EX | fcntl.LOCK_NB); return place
+            except OSError: place.close()
+        time.sleep(0.2)
 def one(f):
+    with free_place(): return run(f)
+def run(f):
     began = time.time()
     r = docker("exec", name, "bash", "-c", """
 d=$(mktemp -d) && cp -a /src "$d/r" && mkdir "$d/t" && chown -R tester "$d" && cd "$d/r" || exit 125

@@ -150,7 +150,7 @@ Yes, a Python one. `bosun suite` in WSL sends the checkout you are in to a Linux
 
 - It runs every `test_*.py` in `tests/` and `scripts/tests/`, or the files you name. Each gets a copy of the checkout of its own, and the longest start first.
 - Exit 0: every file passed. Exit 1: the output of each file that failed is at the end. Exit 69: it never ran there, so use `bosun run`.
-- One suite runs there at a time, on all but two of its processors, and gives way to other work. Stopping the command stops it there.
+- Suites of several checkouts run there together: each test file takes one of the places they share, one for each processor but two. They give way to other work. A second suite of the same checkout waits for the first. Stopping the command stops it there.
 - Ignored files and `.env` files stay home, as with `bosun away`.
 
 ## How do I test it?

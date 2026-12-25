@@ -16,13 +16,13 @@ FAKES = {
 shift
 cd "TOP/far" && HOME="TOP/far" exec bash -c "$*"
 """,
-    # The container is a folder of the test: `run` notes which checkout it shows, `exec` runs a file on it.
-    "docker": """echo "$1 $2" >> TOP/docker.log
+    # The container is a folder of the test: `run` notes which checkout it shows under its name, `exec` runs a file on it.
+    "docker": """[ "$1" = exec ] || echo "$*" >> TOP/docker.log
 case "$1" in
   image) [ "$3" = tests ] ;;
-  run) for a; do case "$a" in *:/src:ro) echo "${a%:/src:ro}" > TOP/src ;; esac; done ;;
-  exec) script="${5//\\/src/$(cat TOP/src)}"; exec bash -c "$script" "${@:6}" ;;
-  rm) kill -9 $(cat TOP/pids) 2>/dev/null ; true ;;
+  run) for a; do case "$a" in *:/src:ro) src="${a%:/src:ro}" ;; bosun-suite-*) name="$a" ;; esac; done; echo "$src" > "TOP/$name" ;;
+  exec) script="${5//\\/src/$(cat "TOP/$2")}"; BOX="$2" exec bash -c "$script" "${@:6}" ;;
+  rm) kill -9 $(cat "TOP/pids-$3") 2>/dev/null ; true ;;
 esac
 """,
     "chown": "true\n",
@@ -30,7 +30,7 @@ esac
 for a; do case "$a" in GIVEN*=*) export "$a" ;; esac; done
 exec TOP/bin/run-file "${@: -1}"
 """,
-    "run-file": 'echo $$ >> TOP/pids; exec python3 "$1"\n',
+    "run-file": 'echo $$ >> "TOP/pids-$BOX"; exec python3 "$1"\n',
 }
 
 
@@ -65,7 +65,9 @@ class Suite(unittest.TestCase):
         self.assertRegex(r.stdout, r"ok .* tests/test_a.py  1 passed")
         self.assertRegex(r.stdout, r"ok .* scripts/tests/test_b.py  2 passed")
         self.assertRegex(r.stdout, r"2 test files, 0 failed, on far in \d+ s\n$")
-        self.assertIn("rm -f", (self.top / "docker.log").read_text())
+        did = (self.top / "docker.log").read_text()
+        self.assertIn("rm -f", did)
+        self.assertRegex(did, r"run .*--oom-score-adj 1000 ")  # short of memory, that machine drops a test, never its own work
 
     def test_a_setting_reaches_the_tests(self):
         self.write("tests/test_a.py", "import os; print(os.environ.get('GIVEN_A'), os.environ.get('GIVEN_B'), '1 passed')")
@@ -131,7 +133,26 @@ class Suite(unittest.TestCase):
         time.sleep(0.5)
         self.assertEqual(beat.read_text(), last)
 
-    def test_the_second_suite_waits_for_the_first(self):
+    def test_suites_of_two_checkouts_share_the_places(self):
+        # On 2026-12-25 the last two files of one project held the whole machine for 12 minutes while three suites waited.
+        other, places = self.top / "home/Other", os.cpu_count() - 2
+        each = places + 2
+        slow = "import time; a = time.time(); time.sleep(1.5); print('from', a, 'to', time.time(), '1 passed')\n"
+        for repo in (self.repo, other):
+            (repo / "tests").mkdir(parents=True, exist_ok=True)
+            for n in range(each):
+                (repo / f"tests/test_s{n}.py").write_text(slow)
+        subprocess.run(["git", "init", "-q", other], check=True, env=self.env)
+        ps = [subprocess.Popen([sys.executable, "-I", SUITE, *(f"tests/test_s{n}.py" for n in range(each))], cwd=repo, env=self.env, text=True,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE) for repo in (self.repo, other)]
+        said = [p.communicate(timeout=60) for p in ps]
+        self.assertEqual([p.returncode for p in ps], [0, 0], said)
+        spans = [[tuple(map(float, line.split("from ")[1].split()[::2][:2])) for line in out.splitlines() if "from " in line] for out, _ in said]
+        self.assertLess(max(min(a for a, _ in s) for s in spans), min(max(b for _, b in s) for s in spans), "one waited for the other")
+        at_once = max(sum(a <= t < b for s in spans for a, b in s) for s in spans for t, _ in s)
+        self.assertLessEqual(at_once, places)
+
+    def test_a_second_suite_of_the_same_checkout_waits_for_the_first(self):
         self.write("tests/test_a.py", "import time; print('from', time.time()); time.sleep(1.5); print('to', time.time())")
         ps = [subprocess.Popen([sys.executable, "-I", SUITE, "tests/test_a.py"], cwd=self.repo, env=self.env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE) for _ in range(2)]
         said = [p.communicate(timeout=60) for p in ps]
