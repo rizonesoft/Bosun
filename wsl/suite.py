@@ -5,7 +5,8 @@ A full suite holds a slot here for up to an hour, one file after another, while 
 checkout there as it is now, uncommitted changes included, and takes no slot and no processor time of this machine.
 
 BOSUN_SUITE_HOST in ~/.config/bosun/env names the machine (an ssh name that needs no password), and BOSUN_SUITE_IMAGE the
-Docker image that holds the tests' tools. Without files it runs every test_*.py in tests/ and scripts/tests/. Each file
+Docker image that holds the tests' tools. Without files it runs every test_*.py in tests/ and scripts/tests/, less those of
+the Conclave kits while no script of a kit differs from .conclave/kits.json: the kits' repository has passed them. Each file
 has a copy of the checkout of its own, so no two can meet in one folder. The longest files start first, by their last
 time there. -e gives the tests a setting, such as -e CONCLAVE_FULL_TESTS=1 for those that are skipped otherwise. Suites of several checkouts share that machine's places, one place for each file; a second suite of the same checkout waits for the first. Ignored files and .env files stay home.
 
@@ -14,6 +15,7 @@ or folder the container lacks fails there: run that file here. Exit 69 means it 
 can't be reached. Then use bosun run.
 """
 import argparse
+import hashlib
 import importlib.util
 import json
 import os
@@ -121,7 +123,24 @@ def test_files(root, asked):
             if not (root / name).is_file():
                 raise away.Here(f"{name} is no file of {root}")
         return asked
-    return sorted(str(p.relative_to(root)) for d in ("tests", "scripts/tests") for p in (root / d).glob("test_*.py"))
+    found = sorted(str(p.relative_to(root)) for d in ("tests", "scripts/tests") for p in (root / d).glob("test_*.py"))
+    kits = proven(root)
+    if left := len(kits & set(found)):
+        print(f"[bosun] {left} of the kits left out: no script of a kit was changed here (name them to run them)", file=sys.stderr, flush=True)
+    return [f for f in found if f not in kits]
+
+
+def proven(root):
+    """The kits' own test files, when every script of the kits is as it was installed; else none."""
+    try:
+        files = {n: e["sha256"] for n, e in json.loads((root / ".conclave/kits.json").read_text())["files"].items() if n.endswith(".py")}
+        for name, digest in files.items():
+            data = (root / name).read_bytes()
+            if digest not in (hashlib.sha256(data).hexdigest(), hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest()):
+                return set()
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return set()
+    return {n for n in files if pathlib.PurePosixPath(n).name.startswith("test_")}
 
 
 def hang_up(p):

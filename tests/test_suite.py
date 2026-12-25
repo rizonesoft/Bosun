@@ -1,5 +1,7 @@
 """bosun suite: a checkout's test files run on another machine, side by side, and what they say there is the answer. A fake ssh
 stands in for the machine (a second home folder on this one), and a fake docker runs each file on it."""
+import hashlib
+import json
 import os
 import pathlib
 import signal
@@ -90,6 +92,22 @@ class Suite(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertRegex(r.stdout, r"FAIL .* tests/test_a.py")
         self.assertRegex(r.stdout, r"2 test files, 1 failed, 5 tests skipped, on far")
+
+    def test_the_kits_tests_run_only_where_a_kit_script_is_the_projects_own(self):
+        # On 2026-12-25 eleven projects each ran the same 19 files for up to 22 minutes; the kits' own repository had passed them.
+        self.write("scripts/tool.py", "one")
+        recorded = {n: {"kit": "k", "sha256": hashlib.sha256((self.repo / n).read_bytes()).hexdigest()} for n in ("scripts/tool.py", "scripts/tests/test_b.py")}
+        (self.repo / ".conclave").mkdir()
+        self.write(".conclave/kits.json", json.dumps({"files": recorded}))
+        r = self.suite()
+        self.assertRegex(r.stdout, r"1 test files, 0 failed, on far", r.stderr)
+        self.assertIn("1 of the kits left out", r.stderr)
+        self.assertIn("test_b.py", self.suite("scripts/tests/test_b.py").stdout)  # named: it runs
+        (self.repo / "scripts/tool.py").write_bytes(b"one\r\n")                     # Windows' line ends change nothing
+        self.assertIn("1 test files", self.suite().stdout)
+        for change in (lambda: self.write("scripts/tool.py", "two"), (self.repo / "scripts/tool.py").unlink):
+            change()
+            self.assertIn("2 test files", self.suite().stdout)
 
     def test_one_file_can_be_named_and_a_wrong_name_is_no_pass(self):
         self.assertRegex(self.suite("tests/test_a.py").stdout, r"1 test files, 0 failed")
