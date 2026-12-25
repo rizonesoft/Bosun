@@ -146,7 +146,7 @@ Yes. `bosun away -- <command>` in WSL runs a read-only check of the checkout you
 
 ### Can another machine take a whole test suite?
 
-Yes, a Python one. `bosun suite` in WSL sends the checkout you are in to a Linux machine you name, uncommitted changes included, and runs its test files there side by side in a Docker container. It takes no slot here. Name both once in `~/.config/bosun/env`: `BOSUN_SUITE_HOST=me@my-server` (an SSH name that signs in without a password) and `BOSUN_SUITE_IMAGE=my-tests` (an image on that machine with your tests' tools and a user `tester`).
+Yes, a Python one. `bosun suite` in WSL sends the checkout you are in to a Linux machine you name, uncommitted changes included, and runs its test files there side by side in a Docker container. It takes no slot here. Name both once in `~/.config/bosun/env`: `BOSUN_SUITE_HOST=me@my-server` (an SSH name that signs in without a password) and `BOSUN_SUITE_IMAGE=my-tests` (an image on that machine with your tests' tools and a user `tester`). `-e NAME=VALUE` gives the tests a setting, for those that are skipped without one.
 
 - It runs every `test_*.py` in `tests/` and `scripts/tests/`, or the files you name. Each gets a copy of the checkout of its own, and the longest start first.
 - Exit 0: every file passed. Exit 1: the output of each file that failed is at the end. Exit 69: it never ran there, so use `bosun run`.

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""bosun suite [FILE...]: runs a checkout's Python test files on another Linux machine, side by side in a container.
+"""bosun suite [-e NAME=VALUE] [FILE...]: runs a checkout's Python test files on another Linux machine, side by side in a container.
 
 A full suite holds a slot here for up to an hour, one file after another, while a server stands idle. This sends the
 checkout there as it is now, uncommitted changes included, and takes no slot and no processor time of this machine.
@@ -7,7 +7,7 @@ checkout there as it is now, uncommitted changes included, and takes no slot and
 BOSUN_SUITE_HOST in ~/.config/bosun/env names the machine (an ssh name that needs no password), and BOSUN_SUITE_IMAGE the
 Docker image that holds the tests' tools. Without files it runs every test_*.py in tests/ and scripts/tests/. Each file
 has a copy of the checkout of its own, so no two can meet in one folder. The longest files start first, by their last
-time there. One suite runs there at a time; the next waits for it. Ignored files and .env files stay home.
+time there. -e gives the tests a setting, such as -e CONCLAVE_FULL_TESTS=1 for those that are skipped otherwise. One suite runs there at a time; the next waits for it. Ignored files and .env files stay home.
 
 Its answer is the answer: 0 when every file passed, 1 with the output of each file that failed, or in which every test was skipped. A test that needs a tool
 or folder the container lacks fails there: run that file here. Exit 69 means it never ran there: no machine named, or it
@@ -18,6 +18,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import re
 import shlex
 import signal
 import subprocess
@@ -88,8 +89,9 @@ def one(f):
     began = time.time()
     r = docker("exec", name, "bash", "-c", """
 d=$(mktemp -d) && cp -a /src "$d/r" && mkdir "$d/t" && chown -R tester "$d" && cd "$d/r" || exit 125
-runuser -u tester -- env HOME=/home/tester LANG=C.UTF-8 TMPDIR="$d/t" python3 -m pytest -q -p no:cacheprovider "$1"; e=$?
-rm -rf "$d"; exit $e""", "one", f, wait=job["limit"])
+f="$1"; shift
+runuser -u tester -- env HOME=/home/tester LANG=C.UTF-8 TMPDIR="$d/t" "$@" python3 -m pytest -q -p no:cacheprovider "$f"; e=$?
+rm -rf "$d"; exit $e""", "one", f, *job["env"], wait=job["limit"])
     took = time.time() - began
     skipped = re.search(r"\b(\d+) skipped", r.stdout[-300:])
     if skipped and not re.search(r"\b\d+ passed", r.stdout[-300:]): r.returncode = r.returncode or 5   # nothing was tested
@@ -129,7 +131,10 @@ def hang_up(p):
 def main(argv):
     ap = argparse.ArgumentParser(prog="bosun suite", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("files", nargs="*", metavar="FILE", help="a test file, from the top of the checkout (default: all of them)")
+    ap.add_argument("-e", "--env", action="append", default=[], metavar="NAME=VALUE", help="a setting the tests get there; can be given again")
     a = ap.parse_args(argv)
+    if bad := [e for e in a.env if not re.fullmatch(r"[A-Za-z_]\w*=.*", e, re.S)]:
+        ap.error(f"{bad[0]!r} is not NAME=VALUE")
     host, image = os.environ.get("BOSUN_SUITE_HOST"), os.environ.get("BOSUN_SUITE_IMAGE")
     began, failed, ended, seen, skipped = time.time(), [], False, 0, 0
     p = None
@@ -142,7 +147,7 @@ def main(argv):
             raise away.Here(f"{root} has no test_*.py in tests or scripts/tests")
         ssh = away.ssh_command()
         p = subprocess.Popen([*ssh, host, "python3 -I -c " + shlex.quote(FAR)], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-        job = {"image": image, "place": away.placed(root).replace("/", "%"), "names": names, "files": files, "limit": LIMIT_S}
+        job = {"image": image, "place": away.placed(root).replace("/", "%"), "names": names, "files": files, "env": a.env, "limit": LIMIT_S}
         try:
             p.stdin.write(json.dumps(job).encode() + b"\n")
             p.stdin.flush()

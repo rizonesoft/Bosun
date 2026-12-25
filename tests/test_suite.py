@@ -21,12 +21,13 @@ cd "TOP/far" && HOME="TOP/far" exec bash -c "$*"
 case "$1" in
   image) [ "$3" = tests ] ;;
   run) for a; do case "$a" in *:/src:ro) echo "${a%:/src:ro}" > TOP/src ;; esac; done ;;
-  exec) script="${5//\\/src/$(cat TOP/src)}"; exec bash -c "$script" "$6" "$7" ;;
+  exec) script="${5//\\/src/$(cat TOP/src)}"; exec bash -c "$script" "${@:6}" ;;
   rm) kill -9 $(cat TOP/pids) 2>/dev/null ; true ;;
 esac
 """,
     "chown": "true\n",
     "runuser": """while [ "$1" != "--" ]; do shift; done
+for a; do case "$a" in GIVEN*=*) export "$a" ;; esac; done
 exec TOP/bin/run-file "${@: -1}"
 """,
     "run-file": 'echo $$ >> TOP/pids; exec python3 "$1"\n',
@@ -65,6 +66,12 @@ class Suite(unittest.TestCase):
         self.assertRegex(r.stdout, r"ok .* scripts/tests/test_b.py  2 passed")
         self.assertRegex(r.stdout, r"2 test files, 0 failed, on far in \d+ s\n$")
         self.assertIn("rm -f", (self.top / "docker.log").read_text())
+
+    def test_a_setting_reaches_the_tests(self):
+        self.write("tests/test_a.py", "import os; print(os.environ.get('GIVEN_A'), os.environ.get('GIVEN_B'), '1 passed')")
+        r = self.suite("-e", "GIVEN_A=1", "-e", "GIVEN_B=two words", "tests/test_a.py")
+        self.assertRegex(r.stdout, r"ok .* tests/test_a.py  1 two words 1 passed", r.stderr)
+        self.assertEqual(self.suite("-e", "GIVEN_A", "tests/test_a.py").returncode, 2)
 
     def test_a_failure_there_is_told_with_its_output(self):
         self.write("tests/test_a.py", "import sys; print('the reason'); print('1 failed'); sys.exit(1)")
