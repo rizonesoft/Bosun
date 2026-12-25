@@ -28,6 +28,14 @@ if [ "${1:-}" = "away" ]; then
   [ -n "${BOSUN_AWAY_HOST:-}" ] && export BOSUN_AWAY_HOST
   exec python3 -I "$away" "$@"
 fi
+# A whole Python test suite on the other machine, its files side by side in a container: no slot and no processor of this one.
+if [ "${1:-}" = "suite" ]; then
+  shift
+  suite="$(dirname "$(readlink -f "$0")")/suite.py"
+  [ -f "$suite" ] || suite="$HOME/.local/share/bosun/suite.py"
+  export BOSUN_SUITE_HOST="${BOSUN_SUITE_HOST:-}" BOSUN_SUITE_IMAGE="${BOSUN_SUITE_IMAGE:-}"
+  exec python3 -I "$suite" "$@"
+fi
 
 guest_avail_mb() { awk '/^MemAvailable:/ {print int($2/1024)}' /proc/meminfo; }
 # A whole number read as bosun.exe reads one (dm::parse_count): digits only, leading zeros allowed, at most $4, put

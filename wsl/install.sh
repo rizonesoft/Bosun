@@ -22,8 +22,9 @@ install -m 755 "$here/bosun" "$HOME/bin/bosun"
 install -m 644 "$here/bosun_log.py" "$HOME/.local/share/bosun/bosun_log.py"
 install -m 755 "$here/enable-write-budget.sh" "$HOME/.local/share/bosun/enable-write-budget.sh"
 install -m 644 "$here/away.py" "$HOME/.local/share/bosun/away.py"
-# The machine `bosun away` uses is the owner's own line in this file, so installing again keeps it.
-away="$(grep '^BOSUN_AWAY_HOST=' "$HOME/.config/bosun/env" 2>/dev/null || true)"
+install -m 644 "$here/suite.py" "$HOME/.local/share/bosun/suite.py"
+# Every other line of this file is the owner's own, such as the machines `bosun away` and `bosun suite` use, and stays.
+away="$(grep -v '^BOSUN_EXE=' "$HOME/.config/bosun/env" 2>/dev/null || true)"
 printf 'BOSUN_EXE=%q\n%s' "$exe" "${away:+$away$'\n'}" > "$HOME/.config/bosun/env"
 
 cat > "$HOME/.config/systemd/user/bosun-log.service" <<EOF

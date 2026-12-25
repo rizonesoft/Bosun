@@ -277,6 +277,26 @@ def line(pipe):
     return out
 
 
+def send(root, files, to, ssh, left):
+    """Copies a checkout, with the files named and its .git, into a folder there."""
+    copy = ["rsync", "-a", "--modify-window=-1", "-e", shlex.join(ssh)]
+    a = subprocess.run([*copy, "--from0", "--files-from=-", f"{root}/", to], input=b"\0".join(map(os.fsencode, files)),
+                       capture_output=True, check=False, timeout=left(), preexec_fn=die_with_parent)
+    own, shared = (pathlib.Path(os.fsdecode(git(root, "rev-parse", "--path-format=absolute", x).rstrip(b"\n")))
+                   for x in ("--git-dir", "--git-common-dir"))
+    # A linked worktree goes as a plain checkout: the shared .git without what is the main checkout's own (its
+    # HEAD, index, a merge under way), then the worktree's in its place.
+    mine = [f"--exclude=/{x}" for x in OWN] if own != shared else []
+    b = subprocess.run([*copy, "--delete", "--delete-excluded", "--exclude=*.lock", "--exclude=/worktrees", *mine,
+                        f"{shared}/", f"{to}.git/"],
+                       capture_output=True, check=False, timeout=left(), preexec_fn=die_with_parent)
+    c = subprocess.run([*copy, "--exclude=*.lock", "--exclude=/commondir", "--exclude=/gitdir", "--exclude=/worktrees",
+                        f"{own}/", f"{to}.git/"],
+                       capture_output=True, check=False, timeout=left(), preexec_fn=die_with_parent) if mine else b
+    if a.returncode or b.returncode or c.returncode:
+        raise Here("the copy failed: " + os.fsdecode((a.stderr + b.stderr + c.stderr).strip()[-150:]))
+
+
 def far(host, roots, cwd, command, extra, drop, limit):
     """The command's output there, as (stdout, stderr), or Here with the reason."""
     ssh = ssh_command()
@@ -305,23 +325,7 @@ def far(host, roots, cwd, command, extra, drop, limit):
                 raise Here(f"{host}: {answer['busy']}")
             lists = [names(r) for r in roots]
             for root, where, files in zip(roots, rel, lists):
-                to = f"{host}:{shlex.quote(answer['place'] + '/' + where)}/"
-                copy = ["rsync", "-a", "--modify-window=-1", "-e", shlex.join(ssh)]
-                a = subprocess.run([*copy, "--from0", "--files-from=-", f"{root}/", to], input=b"\0".join(map(os.fsencode, files)),
-                                   capture_output=True, check=False, timeout=left(), preexec_fn=die_with_parent)
-                own, shared = (pathlib.Path(os.fsdecode(git(root, "rev-parse", "--path-format=absolute", x).rstrip(b"\n")))
-                               for x in ("--git-dir", "--git-common-dir"))
-                # A linked worktree goes as a plain checkout: the shared .git without what is the main checkout's own (its
-                # HEAD, index, a merge under way), then the worktree's in its place.
-                mine = [f"--exclude=/{x}" for x in OWN] if own != shared else []
-                b = subprocess.run([*copy, "--delete", "--delete-excluded", "--exclude=*.lock", "--exclude=/worktrees", *mine,
-                                    f"{shared}/", f"{to}.git/"],
-                                   capture_output=True, check=False, timeout=left(), preexec_fn=die_with_parent)
-                c = subprocess.run([*copy, "--exclude=*.lock", "--exclude=/commondir", "--exclude=/gitdir", "--exclude=/worktrees",
-                                    f"{own}/", f"{to}.git/"],
-                                   capture_output=True, check=False, timeout=left(), preexec_fn=die_with_parent) if mine else b
-                if a.returncode or b.returncode or c.returncode:
-                    raise Here("the copy failed: " + os.fsdecode((a.stderr + b.stderr + c.stderr).strip()[-150:]))
+                send(root, files, f"{host}:{shlex.quote(answer['place'] + '/' + where)}/", ssh, left)
             p.stdin.write(json.dumps(lists).encode() + b"\n")
             p.stdin.flush()
             out, mark, end = b"".join(iter(lambda: p.stdout.read(1 << 20), b"")).rpartition(MARK)
