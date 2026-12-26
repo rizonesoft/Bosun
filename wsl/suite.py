@@ -88,12 +88,16 @@ with starting:
 if r.returncode:
     say(no="the container does not start: " + r.stderr.strip()[-300:]); sys.exit()
 def free_place():                                # one of the places all suites share; a lock goes with the process that holds it
-    while True:
-        for n in random.sample(range(workers), workers):
-            place = open(base / f"place-{n}", "w")
-            try: fcntl.flock(place, fcntl.LOCK_EX | fcntl.LOCK_NB); return place
-            except OSError: place.close()
-        time.sleep(0.2)
+    # One waits at the places, the others behind it in the order they came: without the door, a suite that had just given
+    # a place back took it again before the one that waited had looked.
+    with open(base / "place-door", "w") as door:
+        fcntl.flock(door, fcntl.LOCK_EX)
+        while True:
+            for n in random.sample(range(workers), workers):
+                place = open(base / f"place-{n}", "w")
+                try: fcntl.flock(place, fcntl.LOCK_EX | fcntl.LOCK_NB); return place
+                except OSError: place.close()
+            time.sleep(0.2)
 def one(f):
     with free_place(): return run(f)
 def run(f):
